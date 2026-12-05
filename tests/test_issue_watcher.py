@@ -2257,6 +2257,284 @@ class IssueWatcherTests(unittest.TestCase):
         with self.assertRaisesRegex(WATCHER.WatcherError, "orca.handoff_agent"):
             WATCHER.load_config(bad_path)
 
+    def test_sync_local_base_branch_handles_squash_subsumed_divergence_and_pushes(self) -> None:
+        bare = self.root / "origin-squash.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", str(bare)], check=True)
+        (self.repo / "shared.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "shared.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "add shared base"], check=True,
+                       stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "push", "-u", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        # Local has 2 commits: commit A (shared.txt -> v2) + commit B (local_extra.txt)
+        (self.repo / "shared.txt").write_text("v2 from commit A\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "shared.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "local commit A"], check=True,
+                       stdout=subprocess.PIPE)
+        (self.repo / "local_extra.txt").write_text("extra local\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "local_extra.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "local commit B"], check=True,
+                       stdout=subprocess.PIPE)
+
+        # Remote has a squash-merge commit incorporating commit A + another PR's file
+        clone = self.root / "remote-squash-clone"
+        subprocess.run(["git", "clone", str(bare), str(clone)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(clone), "config", "user.name", "Remote"], check=True)
+        subprocess.run(["git", "-C", str(clone), "config", "user.email", "r@example.com"], check=True)
+        (clone / "shared.txt").write_text("v2 from commit A\n", encoding="utf-8")
+        (clone / "other_pr.txt").write_text("other pr\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(clone), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(clone), "commit", "-m", "squash PR (#99)"], check=True,
+                       stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(clone), "push", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        res = WATCHER.sync_local_base_branch(self.repo, "main", fetch=True, auto_push=True)
+        self.assertEqual("synced", res["status"])
+        self.assertEqual("auto-rebase-push", res["mode"])
+        counts = WATCHER._rev_list_counts(self.repo, "HEAD", "refs/remotes/origin/main")
+        self.assertEqual((0, 0), counts)
+        self.assertEqual("v2 from commit A\n", (self.repo / "shared.txt").read_text(encoding="utf-8"))
+        self.assertEqual("extra local\n", (self.repo / "local_extra.txt").read_text(encoding="utf-8"))
+        self.assertEqual("other pr\n", (self.repo / "other_pr.txt").read_text(encoding="utf-8"))
+
+        # All-subsumed case: local commit C is completely contained in a remote squash commit
+        (self.repo / "subsumed.txt").write_text("subsumed\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "subsumed.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "local commit C"], check=True,
+                       stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(clone), "pull", "--ff-only"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (clone / "subsumed.txt").write_text("subsumed\n", encoding="utf-8")
+        (clone / "other_pr2.txt").write_text("other2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(clone), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(clone), "commit", "-m", "squash PR (#100)"], check=True,
+                       stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(clone), "push", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        res2 = WATCHER.sync_local_base_branch(self.repo, "main", fetch=True, auto_push=True)
+        self.assertEqual("synced", res2["status"])
+        self.assertEqual("squash-skip", res2["mode"])
+        self.assertEqual((0, 0), WATCHER._rev_list_counts(self.repo, "HEAD", "refs/remotes/origin/main"))
+        self.assertEqual("other2\n", (self.repo / "other_pr2.txt").read_text(encoding="utf-8"))
+
+    def test_branch_divergence_conflict_auto_dispatch_sandbox_resolve_and_host_push(self) -> None:
+        bare = self.root / "origin-conflict.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", str(bare)], check=True)
+        (self.repo / "conflict.txt").write_text("line1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "conflict.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "base conflict file"], check=True,
+                       stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "push", "-u", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        # Remote modifies conflict.txt
+        clone = self.root / "remote-conflict-clone"
+        subprocess.run(["git", "clone", str(bare), str(clone)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(clone), "config", "user.name", "Remote"], check=True)
+        subprocess.run(["git", "-C", str(clone), "config", "user.email", "r@example.com"], check=True)
+        (clone / "conflict.txt").write_text("remote-change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(clone), "add", "conflict.txt"], check=True)
+        subprocess.run(["git", "-C", str(clone), "commit", "-m", "remote edit"], check=True,
+                       stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(clone), "push", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        # Local modifies conflict.txt incompatibly
+        (self.repo / "conflict.txt").write_text("local-change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "conflict.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "local edit"], check=True,
+                       stdout=subprocess.PIPE)
+
+        config = self.config()
+        config["policy"]["auto_push_local_branch"] = True
+        config["policy"]["max_branch_sync_resolutions"] = 2
+        ledger = WATCHER.Ledger(self.db, 3000)
+        self.addCleanup(ledger.close)
+
+        wt_dir = self.root / "branch-sync-wt-1"
+        wt_branch = "branch-sync-main-1"
+        dispatch_calls: list[tuple[str, ...]] = []
+
+        def fake_orca_dispatch(_cfg: dict, *args: str) -> dict:
+            dispatch_calls.append(args)
+            if args[:2] == ("orchestration", "task-create"):
+                return {"result": {"task": {"id": "task_bs_1"}}}
+            if args[:2] == ("orchestration", "worker-start"):
+                subprocess.run(
+                    ["git", "-C", str(self.repo), "worktree", "add", "-b", wt_branch, str(wt_dir), "main"],
+                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                return {
+                    "result": {
+                        "dispatch": {"id": "ctx_bs_1"},
+                        "worktree": {"id": f"repo::{wt_dir}", "path": str(wt_dir), "branch": wt_branch},
+                    }
+                }
+            return {"ok": True}
+
+        with mock.patch.object(WATCHER, "orca_call", side_effect=fake_orca_dispatch):
+            WATCHER.reconcile_pull_requests(config, ledger, run_id="run_1")
+            state = ledger.branch_sync_state("owner/repo")
+            self.assertIsNotNone(state)
+            assert state is not None
+            self.assertEqual("resolving", state["status"])
+            self.assertEqual(1, state["attempts"])
+            self.assertEqual("ctx_bs_1", state["orca_dispatch_id"])
+            # Second reconcile while resolving does NOT dispatch a duplicate worker
+            count_before = len(dispatch_calls)
+            WATCHER.reconcile_pull_requests(config, ledger, run_id="run_1")
+            self.assertEqual(count_before, len(dispatch_calls))
+
+        # Simulate network-isolated sandbox worker resolving conflict locally without git fetch/push
+        subprocess.run(
+            ["git", "-C", str(wt_dir), "rebase", "refs/remotes/origin/main"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        (wt_dir / "conflict.txt").write_text("remote-change\nlocal-change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt_dir), "add", "conflict.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(wt_dir), "rebase", "--continue"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**WATCHER.os.environ, "GIT_EDITOR": "true"},
+        )
+        resolved_head = WATCHER.git(wt_dir, "rev-parse", "HEAD")
+        remote_sha = WATCHER.git(self.repo, "rev-parse", "refs/remotes/origin/main")
+        receipt_line = (
+            "AUTOPILOT_BRANCH_SYNC_RESULT: "
+            + json.dumps({
+                "status": "resolved",
+                "branch": "main",
+                "base_sha": remote_sha,
+                "head_sha": resolved_head,
+                "summary": "Resolved conflict.txt locally",
+            })
+        )
+
+        def fake_orca_reconcile(_cfg: dict, *args: str) -> dict:
+            if args[:2] == ("orchestration", "worker-show"):
+                return {"result": {"worker": {"state": "completed"}}}
+            if args[:2] == ("orchestration", "worker-read"):
+                return {"result": {"content": receipt_line}}
+            return {"ok": True}
+
+        with mock.patch.object(WATCHER, "orca_call", side_effect=fake_orca_reconcile):
+            completed = WATCHER.reconcile_branch_sync_workers(config, ledger)
+
+        self.assertEqual(1, len(completed))
+        self.assertEqual("synced", completed[0]["status"])
+        self.assertEqual((0, 0), WATCHER._rev_list_counts(self.repo, "HEAD", "refs/remotes/origin/main"))
+        self.assertEqual(
+            "remote-change\nlocal-change\n",
+            (self.repo / "conflict.txt").read_text(encoding="utf-8"),
+        )
+        bare_head = subprocess.run(
+            ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/main"],
+            check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout.strip()
+        self.assertEqual(WATCHER.git(self.repo, "rev-parse", "HEAD"), bare_head)
+        self.assertFalse(wt_dir.exists())
+
+    def test_branch_divergence_respects_dirty_lock_retry_cap_and_push_failure(self) -> None:
+        bare = self.root / "origin-guards.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", str(bare)], check=True)
+        (self.repo / "file.txt").write_text("v0\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "file.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "init file"], check=True,
+                       stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "push", "-u", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        # Create real conflict
+        clone = self.root / "remote-guards-clone"
+        subprocess.run(["git", "clone", str(bare), str(clone)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(clone), "config", "user.name", "Remote"], check=True)
+        subprocess.run(["git", "-C", str(clone), "config", "user.email", "r@example.com"], check=True)
+        (clone / "file.txt").write_text("remote-v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(clone), "add", "file.txt"], check=True)
+        subprocess.run(["git", "-C", str(clone), "commit", "-m", "remote v1"], check=True,
+                       stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(clone), "push", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        (self.repo / "file.txt").write_text("local-v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "file.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "local v1"], check=True,
+                       stdout=subprocess.PIPE)
+
+        config = self.config()
+        config["policy"]["auto_push_local_branch"] = True
+        config["policy"]["max_branch_sync_resolutions"] = 1
+        ledger = WATCHER.Ledger(self.db, 3000)
+        self.addCleanup(ledger.close)
+
+        # 1. Active local direct-dev lock skips dispatch completely
+        lock_path = WATCHER.git_common_dir(self.repo) / WATCHER.LOCAL_DEV_LOCK_FILENAME
+        lock_path.write_text(json.dumps({"started_at": WATCHER.iso(), "title": "local dev"}), encoding="utf-8")
+        with mock.patch.object(WATCHER, "orca_call") as orca_mock:
+            WATCHER.reconcile_pull_requests(config, ledger, run_id="run_1")
+            orca_mock.assert_not_called()
+        lock_path.unlink()
+
+        # 2. Dirty working tree skips dispatch completely
+        wip = self.repo / "uncommitted.txt"
+        wip.write_text("wip\n", encoding="utf-8")
+        with mock.patch.object(WATCHER, "orca_call") as orca_mock:
+            WATCHER.reconcile_pull_requests(config, ledger, run_id="run_1")
+            orca_mock.assert_not_called()
+        wip.unlink()
+
+        # 3. Exhausting max_branch_sync_resolutions=1 stops at needs-human without looping
+        dispatch_count = 0
+
+        def fail_dispatch(_cfg: dict, *args: str) -> dict:
+            nonlocal dispatch_count
+            dispatch_count += 1
+            raise WATCHER.WatcherError("simulated worker start failure")
+
+        with mock.patch.object(WATCHER, "orca_call", side_effect=fail_dispatch):
+            WATCHER.reconcile_pull_requests(config, ledger, run_id="run_1")
+            state = ledger.branch_sync_state("owner/repo")
+            self.assertIsNotNone(state)
+            assert state is not None
+            self.assertEqual("needs-human", state["status"])
+            self.assertEqual(1, state["attempts"])
+            # Subsequent tick must NOT re-dispatch for the same divergence
+            WATCHER.reconcile_pull_requests(config, ledger, run_id="run_1")
+            self.assertEqual(1, dispatch_count)
+
+        # 4. Host push rejection records push-failed and stops retrying same SHAs
+        ledger.clear_branch_sync_state("owner/repo")
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-B", "main", "refs/remotes/origin/main"],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (self.repo / "ahead-only.txt").write_text("ahead\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "ahead-only.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "ahead commit"], check=True,
+                       stdout=subprocess.PIPE)
+        hook = bare / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho 'protected branch denied' >&2\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+
+        WATCHER.reconcile_pull_requests(config, ledger, run_id="run_1")
+        pf_state = ledger.branch_sync_state("owner/repo")
+        self.assertIsNotNone(pf_state)
+        assert pf_state is not None
+        self.assertEqual("push-failed", pf_state["status"])
+        self.assertIn("protected branch denied", pf_state["summary"])
+        # Verify local commit is intact (never dropped or reset)
+        self.assertTrue((self.repo / "ahead-only.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -241,6 +241,7 @@ def build_config(repo: Path, metadata: dict[str, Any], login: str, orca: str, la
                  require_ci: bool = True,
                  sync_local_branch: bool = True,
                  auto_push_local_branch: bool | None = None,
+                 max_branch_sync_resolutions: int = 2,
                  worker_mode: str = "standard") -> dict[str, Any]:
     normalized_handoff = normalize_handoff_agent(handoff_agent)
     orca_config: dict[str, Any] = {
@@ -271,6 +272,7 @@ def build_config(repo: Path, metadata: dict[str, Any], login: str, orca: str, la
                 if auto_push_local_branch is None
                 else bool(auto_push_local_branch)
             ),
+            "max_branch_sync_resolutions": max(0, int(max_branch_sync_resolutions)),
             "worker_mode": worker_mode if worker_mode in {"standard", "lite"} else "standard",
             "max_risk": "medium",
         },

@@ -31,6 +31,7 @@ import {
   looksLikeLocalAttentionNeeded,
   mergeBoardItems,
   normalizeComparablePath,
+  readBranchSyncDaemonState,
   readLedgerIssues,
   readLocalDevLock,
   resolveGitRepository,
@@ -556,16 +557,41 @@ export async function loadBoardSnapshot(
   const repository = gitInfo.repository
   const autopilot = findAutopilotConfigForRepo(repoPath, repository)
 
-  const [ledgerRows, ghResult, pullRequests, agentState, installedAgents, autopilotRunning, branchSync] =
-    await Promise.all([
+  const [
+    ledgerRows,
+    ghResult,
+    pullRequests,
+    agentState,
+    installedAgents,
+    autopilotRunning,
+    rawBranchSync,
+    branchSyncDaemonState
+  ] = await Promise.all([
       autopilot ? readLedgerIssues(autopilot.dbPath, runner) : Promise.resolve([]),
       fetchGithubIssuesWithStatus(repoPath, runner),
       fetchGithubPullRequests(repoPath, runner),
       collectOrcaAgentState(repoPath, runner, { skipQuestions: true }),
       listInstalledAgents(runner),
       detectAutopilotRunning(autopilot, runner),
-      inspectLocalBranchSync(repoPath, runner)
+      inspectLocalBranchSync(repoPath, runner),
+      autopilot
+        ? readBranchSyncDaemonState(autopilot.dbPath, autopilot.repository || repository, runner)
+        : Promise.resolve(null)
     ])
+  const branchSync: BranchSyncStatus | null = rawBranchSync
+    ? { ...rawBranchSync, daemonState: branchSyncDaemonState }
+    : branchSyncDaemonState &&
+        (branchSyncDaemonState.status === 'resolving' ||
+          branchSyncDaemonState.status === 'push-failed')
+      ? {
+          branch: branchSyncDaemonState.branch || 'main',
+          ahead: branchSyncDaemonState.ahead ?? 0,
+          behind: branchSyncDaemonState.behind ?? 0,
+          hasConflict: false,
+          dirty: false,
+          daemonState: branchSyncDaemonState
+        }
+      : null
   const githubIssues = ghResult.issues
 
   const preferredAgent = await resolvePreferredAgent(
@@ -1503,6 +1529,29 @@ export async function loadBoardSnapshot(
     publication: autopilot?.publication ?? null
   })
 
+  const activeBranchSyncItems: InProgressItem[] = []
+  if (branchSync?.daemonState?.status === 'resolving') {
+    const ds = branchSync.daemonState
+    const attemptTag =
+      ds.attempts && ds.maxAttempts ? ` (${ds.attempts}/${ds.maxAttempts})` : ''
+    activeBranchSyncItems.push({
+      id: `branch-sync-${branchSync.branch}`,
+      issueNumber: null,
+      title: pick({
+        es: `Auto-resolviendo divergencia de rama ${branchSync.branch}${attemptTag}`,
+        en: `Auto-resolving ${branchSync.branch} branch divergence${attemptTag}`,
+        zh: `自动消解本地分支 ${branchSync.branch} 分叉${attemptTag}`
+      }),
+      url: '',
+      statusLabel: pick({
+        es: 'Sincronizando rama',
+        en: 'Auto-syncing branch',
+        zh: '自动同步分叉中'
+      }),
+      updatedAt: ds.updatedAt || syncedAt
+    })
+  }
+
   return {
     projectName: basename(repoPath),
     repository: autopilot?.repository || repository,
@@ -1518,7 +1567,7 @@ export async function loadBoardSnapshot(
     syncedAt,
     error: null,
     needsYou: merged.needsYou,
-    inProgress: [...activeHandoffs, ...merged.inProgress],
+    inProgress: [...activeBranchSyncItems, ...activeHandoffs, ...merged.inProgress],
     completed: merged.completed,
     pullRequests
   }
@@ -1977,11 +2026,14 @@ export async function syncDivergedBranchFromTui(params: {
   repoPath: string
   syncBranch: BranchSyncStatus
   defaultAgent: string | null
+  autoPush?: boolean
   runner?: CommandRunner
 }): Promise<{ mode: 'auto-rebase' | 'agent-launched'; message: string }> {
   const runner = params.runner ?? defaultRunner
   const { branch, hasConflict, dirty } = params.syncBranch
   const remoteRef = `origin/${branch}`
+  const shouldAutoPush =
+    params.autoPush ?? (findAutopilotConfigForRepo(params.repoPath, null)?.autoPushLocalBranch ?? true)
 
   if (!hasConflict && !dirty) {
     const fetchRes = await runner('git', ['-C', params.repoPath, 'fetch', 'origin'], {
@@ -1992,6 +2044,30 @@ export async function syncDivergedBranchFromTui(params: {
         timeoutMs: 20_000
       })
       if (rebaseRes.exitCode === 0) {
+        if (shouldAutoPush) {
+          const pushRes = await runner('git', ['-C', params.repoPath, 'push', 'origin', branch], {
+            timeoutMs: 20_000
+          })
+          if (pushRes.exitCode === 0) {
+            return {
+              mode: 'auto-rebase',
+              message: pick({
+                es: `Rama local ${branch} sincronizada por rebase y enviada a ${remoteRef}`,
+                en: `Rebased local ${branch} onto ${remoteRef} and pushed to origin`,
+                zh: `已自动将本地 ${branch} 变基同步到 ${remoteRef} 并推送至远端`
+              })
+            }
+          }
+          const pushErr = (pushRes.stderr.trim() || pushRes.stdout.trim()).slice(0, 140)
+          return {
+            mode: 'auto-rebase',
+            message: pick({
+              es: `Rebase de ${branch} completado, pero el push falló${pushErr ? `: ${pushErr}` : ''}`,
+              en: `Rebased local ${branch} onto ${remoteRef}, but push failed${pushErr ? `: ${pushErr}` : ''}`,
+              zh: `已完成本地 ${branch} 变基，但推送失败${pushErr ? `：${pushErr}` : ''}`
+            })
+          }
+        }
         return {
           mode: 'auto-rebase',
           message: pick({
@@ -2011,28 +2087,28 @@ export async function syncDivergedBranchFromTui(params: {
       `La rama local \`${branch}\` del repositorio (${params.repoPath}) divergió de \`${remoteRef}\` (${params.syncBranch.ahead} commit(s) adelante y ${params.syncBranch.behind} atrás).`,
       'Sincronizá la rama de forma segura sin perder cambios locales ni commits propios:',
       '1. Revisá `git status` y `git log --left-right --oneline HEAD...origin/' + branch + '`.',
-      '2. Si hay cambios sin commitear, guardalos con `git stash push -u`, luego ejecutá `git fetch origin` y `git rebase origin/' + branch + '` (o `git merge` si corresponde).',
+      '2. Si hay cambios sin commitear, guardalos con `git stash push -u`, luego ejecutá `git fetch origin` (si hay red) y `git rebase origin/' + branch + '` (o `git rebase --onto origin/' + branch + ' <commit>` si ya fue squash-merged).',
       '3. Resolvé conflictos preservando los cambios válidos de ambos lados.',
       '4. Restaurá el stash si había y ejecutá los tests del repositorio.',
-      '5. Si todo pasa limpio, hacé `git push origin ' + branch + '`; si hay un conflicto semántico que requiera decisión del usuario, explicalo brevemente.'
+      '5. Si todo pasa limpio y tenés acceso a GitHub, hacé `git push origin ' + branch + '`; si estás en un sandbox sin red, dejá la rama limpia y verificada para que el daemon del host complete el push automáticamente.'
     ].join('\n'),
     en: [
       `Local branch \`${branch}\` in (${params.repoPath}) diverged from \`${remoteRef}\` (${params.syncBranch.ahead} ahead, ${params.syncBranch.behind} behind).`,
       'Safely sync the branch without losing uncommitted edits or local commits:',
       '1. Inspect `git status` and `git log --left-right --oneline HEAD...origin/' + branch + '`.',
-      '2. Stash uncommitted edits if any, then `git fetch origin` and `git rebase origin/' + branch + '` (or `git merge` when appropriate).',
+      '2. Stash uncommitted edits if any, then `git fetch origin` (if networked) and `git rebase origin/' + branch + '` (or `git rebase --onto origin/' + branch + ' <commit>` when already squash-merged).',
       '3. Resolve conflicts preserving valid local and remote changes.',
       '4. Restore stashed edits and run repository tests.',
-      '5. Push `' + branch + '` to `origin` once clean and green; ask concisely if a semantic conflict needs a human call.'
+      '5. Push `' + branch + '` to `origin` if networked; if in a network-restricted sandbox, leave the branch clean and green so the host Autopilot daemon completes the push automatically.'
     ].join('\n'),
     zh: [
       `当前仓库（${params.repoPath}）的本地分支 \`${branch}\` 与远端 \`${remoteRef}\` 分叉（本地领先 ${params.syncBranch.ahead} 个提交、落后 ${params.syncBranch.behind} 个提交）。`,
       '请帮用户全自动安全同步，不要丢弃用户的任何未提交改动或本地提交：',
       '1. 先检查 `git status` 与 `git log --left-right --oneline HEAD...origin/' + branch + '`。',
-      '2. 若有未提交改动先妥善保存（如 `git stash push -u`），再执行 `git fetch origin` 与 `git rebase origin/' + branch + '`（若不适合 rebase 可改用 `git merge origin/' + branch + '`）。',
+      '2. 若有未提交改动先妥善保存（如 `git stash push -u`），再执行 `git fetch origin`（若无外网可跳过）与 `git rebase origin/' + branch + '`（若部分本地提交已被远端 squash merge 包含，可用 `git rebase --onto origin/' + branch + ' <已合入提交>`）。',
       '3. 逐一解决所有冲突，同时保留本地与远端的有效改动。',
       '4. 冲突解完后恢复之前的暂存改动（如有），并运行仓库测试验证通过。',
-      '5. 若工作区干净且测试全部通过，把同步后的 `' + branch + '` 推送到 `origin`，让后续自动同步恢复正常；若遇到需要人工拍板的语义冲突，向用户简明说明。'
+      '5. 若工作区干净且测试全部通过，可尝试推送 `' + branch + '` 到 `origin`；若当前沙箱无 GitHub 外网，无需阻塞或要求人工推送，保持工作区干净线性领先即可，宿主机 Autopilot 守护进程会自动接管推送。'
     ].join('\n')
   })
 
