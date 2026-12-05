@@ -4,11 +4,13 @@ import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  AgentAttentionStabilityTracker,
   buildAutopilotInstallArgs,
   buildHandoffPrompt,
   buildIssueBody,
   buildLocalDevPrompt,
   buildSystemHealthAlerts,
+  classifyAutopilotManagedSession,
   extractTerminalQuestion,
   fetchGithubPullRequests,
   findAutopilotConfigForRepo,
@@ -24,7 +26,8 @@ import {
   resolvePreferredAgent,
   saveAttachmentsLocally,
   summarizePrChecks,
-  syncBundledSkillsAndCli
+  syncBundledSkillsAndCli,
+  TRANSIENT_ATTENTION_DEBOUNCE_MS
 } from './board-data'
 
 test('parseGithubRepoFromRemote handles SSH and HTTPS GitHub URLs', () => {
@@ -677,4 +680,175 @@ test('syncBundledSkillsAndCli installs all four skills and CLI links for native 
   } finally {
     rmSync(temp, { recursive: true, force: true })
   }
+})
+
+test('classifyAutopilotManagedSession separates Autopilot sessions from manual user sessions', () => {
+  const repoPath = '/Users/demo/orca-autopilot'
+  const activeRepairRows = [
+    {
+      node_id: 'n26',
+      repository: 'Niall-Young/orca-autopilot',
+      issue_number: 26,
+      url: 'https://github.com/Niall-Young/orca-autopilot/issues/26',
+      title: '[Bug] Fix queue false positives',
+      created_at: '2026-12-05T06:00:00Z',
+      issue_updated_at: '2026-12-05T06:10:00Z',
+      status: 'running',
+      attempts: 1,
+      summary: null,
+      pr_url: null,
+      merged_at: null,
+      attempt_status: 'running',
+      attempt_summary: null,
+      orca_worktree_id: 'repo::/Users/demo/workspaces/issue-26',
+      worktree_path: '/Users/demo/workspaces/issue-26'
+    }
+  ]
+
+  // 1. Manual session in primary repo (even mentioning #26 in title) -> null
+  assert.equal(
+    classifyAutopilotManagedSession({
+      agent: {
+        terminalId: 'term_manual_1',
+        agent: 'antigravity',
+        title: '现在这里有2个 PR，顺便看看 #26',
+        worktreeId: `repo::${repoPath}`,
+        worktreePath: repoPath,
+        updatedAt: Date.parse('2026-12-05T07:00:00Z')
+      },
+      repoPath,
+      activeRepairRows
+    }),
+    null
+  )
+
+  // 2. Active repair worker matched by worktree id or path -> repair
+  const repairMatch = classifyAutopilotManagedSession({
+    agent: {
+      terminalId: 'term_repair_26',
+      agent: 'antigravity',
+      title: 'Repair #26',
+      worktreeId: 'repo::/Users/demo/workspaces/issue-26',
+      worktreePath: '/Users/demo/workspaces/issue-26'
+    },
+    repoPath,
+    activeRepairRows
+  })
+  assert.equal(repairMatch?.kind, 'repair')
+
+  // 3. Skill handoff title -> handoff
+  const handoffMatch = classifyAutopilotManagedSession({
+    agent: {
+      terminalId: 'term_handoff_1',
+      agent: 'claude',
+      title: '请严格按照 github-issue-handoff Skill 提交 Issue',
+      worktreePath: repoPath
+    },
+    repoPath,
+    activeRepairRows
+  })
+  assert.equal(handoffMatch?.kind, 'handoff')
+
+  // 4. Local lock with explicit terminalId matches only that terminal, not another manual session
+  const localLock = {
+    lockPath: `${repoPath}/.git/autopilot-local-dev.lock.json`,
+    title: '本地修复样式',
+    terminalId: 'term_local_1',
+    agent: 'codex',
+    startedAt: '2026-12-05T06:50:00Z'
+  }
+  assert.equal(
+    classifyAutopilotManagedSession({
+      agent: {
+        terminalId: 'term_local_1',
+        agent: 'codex',
+        title: '本地修复样式',
+        worktreePath: repoPath
+      },
+      repoPath,
+      activeRepairRows,
+      localLock
+    })?.kind,
+    'local'
+  )
+  assert.equal(
+    classifyAutopilotManagedSession({
+      agent: {
+        terminalId: 'term_other_manual',
+        agent: 'codex',
+        title: '顺手问个问题',
+        worktreePath: repoPath
+      },
+      repoPath,
+      activeRepairRows,
+      localLock
+    }),
+    null
+  )
+})
+
+test('AgentAttentionStabilityTracker debounces transient waiting/idle/done states and passes permission/blocked immediately', () => {
+  const tracker = new AgentAttentionStabilityTracker()
+  const t0 = 1_700_000_000_000
+
+  // Working -> brief waiting -> back to working within debounce window => never stable
+  assert.equal(
+    tracker.evaluate({ sessionKey: 's1', state: 'working', stateSinceMs: t0, nowMs: t0 }).stable,
+    false
+  )
+  const transientWait = tracker.evaluate({
+    sessionKey: 's1',
+    state: 'waiting',
+    stateSinceMs: t0 + 2_000,
+    nowMs: t0 + 2_000
+  })
+  assert.equal(transientWait.stable, false)
+  assert.equal(transientWait.remainingMs, TRANSIENT_ATTENTION_DEBOUNCE_MS)
+
+  // Recovers to working before debounce expires -> resets timer
+  assert.equal(
+    tracker.evaluate({ sessionKey: 's1', state: 'working', stateSinceMs: t0 + 5_000, nowMs: t0 + 5_000 })
+      .stable,
+    false
+  )
+  // Enters done -> still suppressed immediately, then becomes stable after debounce window
+  assert.equal(
+    tracker.evaluate({ sessionKey: 's1', state: 'done', stateSinceMs: t0 + 6_000, nowMs: t0 + 6_000 })
+      .stable,
+    false
+  )
+  assert.equal(
+    tracker.evaluate({
+      sessionKey: 's1',
+      state: 'done',
+      stateSinceMs: t0 + 6_000,
+      nowMs: t0 + 6_000 + TRANSIENT_ATTENTION_DEBOUNCE_MS
+    }).stable,
+    true
+  )
+
+  // Explicit permission and blocked surface immediately even right after working
+  assert.equal(
+    tracker.evaluate({ sessionKey: 's2', state: 'working', nowMs: t0 }).stable,
+    false
+  )
+  assert.equal(
+    tracker.evaluate({ sessionKey: 's2', state: 'permission', nowMs: t0 + 100 }).stable,
+    true
+  )
+  assert.equal(
+    tracker.evaluate({ sessionKey: 's2', state: 'blocked', nowMs: t0 + 200 }).stable,
+    true
+  )
+
+  // Cold-start session already waiting longer than debounceMs surfaces immediately
+  assert.equal(
+    tracker.evaluate({
+      sessionKey: 's3',
+      state: 'waiting',
+      stateSinceMs: t0 - TRANSIENT_ATTENTION_DEBOUNCE_MS - 1_000,
+      nowMs: t0
+    }).stable,
+    true
+  )
 })

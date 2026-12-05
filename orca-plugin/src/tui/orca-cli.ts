@@ -5,11 +5,14 @@ import { copyFileSync, existsSync, mkdirSync, statSync, unlinkSync, writeFileSyn
 import { homedir } from 'node:os'
 import { basename, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { pick } from '../i18n'
 import {
+  AgentAttentionStabilityTracker,
   buildAutopilotInstallArgs,
   buildHandoffPrompt,
   buildLocalDevPrompt,
   buildSystemHealthAlerts,
+  classifyAutopilotManagedSession,
   createAgentReadyIssue,
   defaultRunner,
   extractTerminalQuestion,
@@ -27,12 +30,16 @@ import {
   LOCAL_DEV_LOCK_FILENAME,
   looksLikeLocalAttentionNeeded,
   mergeBoardItems,
+  normalizeComparablePath,
   readLedgerIssues,
   readLocalDevLock,
   resolveGitRepository,
   resolvePreferredAgent,
+  TRANSIENT_ATTENTION_DEBOUNCE_MS,
   type AutopilotConfigInfo,
-  type CommandRunner
+  type CommandRunner,
+  type LedgerIssueRow,
+  type LocalDevLockInfo
 } from '../board-data'
 import type {
   BoardSnapshot,
@@ -128,7 +135,7 @@ function resolvePluginRootFromTui(): string {
     const fileUrl = import.meta.url
     if (fileUrl.startsWith('file://')) {
       // orca-plugin/src/tui/orca-cli.ts -> orca-plugin
-      return resolve(new URL(fileUrl).pathname, '..', '..', '..')
+      return resolve(fileURLToPath(fileUrl), '..', '..', '..')
     }
   } catch {
     // ignore
@@ -140,10 +147,14 @@ function matchesProject(
   entry: { worktreeId?: string; worktreePath?: string; repo?: string },
   repoPath: string
 ): boolean {
-  const normalized = resolve(repoPath)
-  if (entry.worktreePath && resolve(entry.worktreePath) === normalized) return true
-  if (entry.worktreeId && entry.worktreeId.includes(normalized)) return true
-  const projectName = basename(normalized)
+  const normalized = normalizeComparablePath(repoPath)
+  const strippedDrive = normalized.replace(/^[a-z]:/, '')
+  if (entry.worktreePath && normalizeComparablePath(entry.worktreePath) === normalized) return true
+  if (entry.worktreeId) {
+    const wid = (process.platform === 'win32' ? entry.worktreeId.toLowerCase() : entry.worktreeId).replace(/\\/g, '/')
+    if (wid.includes(normalized) || (strippedDrive.startsWith('/') && wid.includes(`::${strippedDrive}`))) return true
+  }
+  const projectName = basename(resolve(repoPath))
   if (entry.repo && entry.repo === projectName) return true
   return false
 }
@@ -260,9 +271,68 @@ export function parseAgentLaunchResult(stdout: string): ParsedAgentLaunch {
   }
 }
 
+async function buildExplicitWaitQuestion(params: {
+  resolved: ResolvedOrcaAgent
+  titleOverride?: string
+  runner: CommandRunner
+}): Promise<Extract<NeedsYouItem, { kind: 'agent-question' }>> {
+  const { resolved, titleOverride, runner } = params
+  const handle = resolved.handle
+  let question = resolved.lastAssistantMessage
+  if (!question && resolved.preview) {
+    question = extractTerminalQuestion(resolved.preview)
+  }
+  if (!question && handle) {
+    const terminalText = await readTerminalText(handle, runner)
+    if (terminalText) {
+      question = extractTerminalQuestion(terminalText)
+    }
+  }
+  if (!question) {
+    question = pick({
+      es: 'El agente espera tu confirmación. Podés responderle directamente o pulsar «Aprobar y seguir».',
+      en: 'Background agent is waiting for your input. Reply directly or click "Approve & continue".',
+      zh: '后台助手正在等待你的确认或输入，可以直接回复指示，或点击「同意继续」。'
+    })
+  }
+  return {
+    id: `agent-${handle || resolved.orcaSessionId || Math.random().toString(36).slice(2)}`,
+    kind: 'agent-question',
+    title:
+      titleOverride ||
+      resolved.title ||
+      pick({
+        es: `El agente en ${resolved.workspace} necesita tu confirmación`,
+        en: `Agent in ${resolved.workspace} needs your confirmation`,
+        zh: `${resolved.workspace} 中的助手需要你确认`
+      }),
+    question,
+    terminalId: handle,
+    workspaceId: resolved.worktreeId,
+    agentName: resolved.agent,
+    state:
+      resolved.state === 'blocked'
+        ? 'blocked'
+        : resolved.state === 'permission'
+          ? 'permission'
+          : 'waiting',
+    updatedAt: new Date(resolved.updatedAt).toISOString()
+  }
+}
+
 export async function collectOrcaAgentState(
   repoPath: string,
-  runner: CommandRunner = defaultRunner
+  runner: CommandRunner = defaultRunner,
+  options?: {
+    activeRepairRows?: readonly LedgerIssueRow[]
+    localLock?: LocalDevLockInfo | null
+    trackedHandoffKeys?: ReadonlySet<string>
+    trackedLocalKeys?: ReadonlySet<string>
+    attentionTracker?: AgentAttentionStabilityTracker
+    nowMs?: number
+    transientDebounceMs?: number
+    skipQuestions?: boolean
+  }
 ): Promise<{
   questions: NeedsYouItem[]
   sessionStates: Map<string, string>
@@ -279,6 +349,11 @@ export async function collectOrcaAgentState(
   const terminalByPaneKey = new Map<string, OrcaTerminalEntry>()
   const handoffAgents: ResolvedOrcaAgent[] = []
   const allAgents: ResolvedOrcaAgent[] = []
+  const nowMs = options?.nowMs ?? Date.now()
+  const tracker = options?.attentionTracker ?? new AgentAttentionStabilityTracker()
+  const debounceMs = options?.transientDebounceMs ?? TRANSIENT_ATTENTION_DEBOUNCE_MS
+  const activeRepairRows = options?.activeRepairRows ?? []
+  const localLock = options?.localLock !== undefined ? options.localLock : readLocalDevLock(repoPath)
 
   const [agentRes, termRes] = await Promise.all([
     runner('orca', ['agent', 'list', '--json'], { timeoutMs: 6_000 }),
@@ -376,39 +451,47 @@ export async function collectOrcaAgentState(
     }
 
     if (
-      resolved.state === 'blocked' ||
-      resolved.state === 'waiting' ||
-      resolved.state === 'permission'
+      !options?.skipQuestions &&
+      (resolved.state === 'blocked' ||
+        resolved.state === 'waiting' ||
+        resolved.state === 'permission')
     ) {
-      let question = resolved.lastAssistantMessage
-      if (!question && resolved.preview) {
-        question = extractTerminalQuestion(resolved.preview)
-      }
-      if (!question && handle) {
-        const terminalText = await readTerminalText(handle, runner)
-        if (terminalText) {
-          question = extractTerminalQuestion(terminalText)
+      const ownership = classifyAutopilotManagedSession({
+        agent: {
+          terminalId: handle,
+          paneKey: resolved.paneKey,
+          orcaSessionId: resolved.orcaSessionId,
+          agent: resolved.agent,
+          title: resolved.title,
+          worktreeId: resolved.worktreeId,
+          worktreePath: resolved.worktreePath,
+          updatedAt: resolved.updatedAt
+        },
+        repoPath,
+        activeRepairRows,
+        localLock,
+        trackedHandoffKeys: options?.trackedHandoffKeys,
+        trackedLocalKeys: options?.trackedLocalKeys
+      })
+      if (ownership) {
+        const sessionKey = handle || resolved.orcaSessionId || resolved.paneKey || ''
+        const stability = tracker.evaluate({
+          sessionKey,
+          state: resolved.state,
+          stateSinceMs: resolved.updatedAt,
+          nowMs,
+          debounceMs
+        })
+        if (stability.stable) {
+          const titleOverride =
+            ownership.kind === 'repair'
+              ? `#${ownership.row.issue_number} ${ownership.row.title}`
+              : ownership.kind === 'local' && ownership.lock
+                ? ownership.lock.title
+                : undefined
+          questions.push(await buildExplicitWaitQuestion({ resolved, titleOverride, runner }))
         }
       }
-      if (!question) {
-        question = '后台助手正在等待你的确认或输入，可以直接回复指示，或点击「同意继续」。'
-      }
-      questions.push({
-        id: `agent-${handle || agent.orcaSessionId || Math.random().toString(36).slice(2)}`,
-        kind: 'agent-question',
-        title: resolved.title || `${resolved.workspace} 中的助手需要你确认`,
-        question,
-        terminalId: handle,
-        workspaceId: resolved.worktreeId,
-        agentName: resolved.agent,
-        state:
-          resolved.state === 'blocked'
-            ? 'blocked'
-            : resolved.state === 'permission'
-              ? 'permission'
-              : 'waiting',
-        updatedAt: new Date(resolved.updatedAt).toISOString()
-      })
     }
   }
 
@@ -462,6 +545,8 @@ export async function loadBoardSnapshot(
   options?: {
     dismissedAlertIds?: ReadonlySet<string>
     nowMs?: number
+    attentionTracker?: AgentAttentionStabilityTracker
+    transientDebounceMs?: number
   }
 ): Promise<BoardSnapshot> {
   const now = options?.nowMs ?? Date.now()
@@ -476,7 +561,7 @@ export async function loadBoardSnapshot(
       autopilot ? readLedgerIssues(autopilot.dbPath, runner) : Promise.resolve([]),
       fetchGithubIssuesWithStatus(repoPath, runner),
       fetchGithubPullRequests(repoPath, runner),
-      collectOrcaAgentState(repoPath, runner),
+      collectOrcaAgentState(repoPath, runner, { skipQuestions: true }),
       listInstalledAgents(runner),
       detectAutopilotRunning(autopilot, runner),
       inspectLocalBranchSync(repoPath, runner)
@@ -492,11 +577,26 @@ export async function loadBoardSnapshot(
   const questionsByHandle = new Map<string, Extract<NeedsYouItem, { kind: 'agent-question' }>>()
   const allQuestions: NeedsYouItem[] = []
   const handoffAlerts: Array<Extract<NeedsYouItem, { kind: 'system-alert' }>> = []
-  for (const q of agentState.questions) {
-    allQuestions.push(q)
-    if (q.kind === 'agent-question' && q.terminalId) {
-      questionsByHandle.set(q.terminalId, q)
-    }
+  const attentionTracker = options?.attentionTracker ?? new AgentAttentionStabilityTracker()
+  const transientDebounceMs = options?.transientDebounceMs ?? TRANSIENT_ATTENTION_DEBOUNCE_MS
+  const managedSessionKeys = new Set<string>()
+  const stabilityByKey = new Map<string, { stable: boolean; remainingMs: number }>()
+
+  const evaluateManagedStability = (agent: ResolvedOrcaAgent) => {
+    const key = agent.handle || agent.orcaSessionId || agent.paneKey || ''
+    if (!key) return { stable: true, remainingMs: 0 }
+    managedSessionKeys.add(key)
+    const cached = stabilityByKey.get(key)
+    if (cached) return cached
+    const res = attentionTracker.evaluate({
+      sessionKey: key,
+      state: agent.state,
+      stateSinceMs: agent.updatedAt,
+      nowMs: now,
+      debounceMs: transientDebounceMs
+    })
+    stabilityByKey.set(key, res)
+    return res
   }
 
   const activeHandoffs: InProgressItem[] = []
@@ -509,9 +609,13 @@ export async function loadBoardSnapshot(
       id: `handoff-exited-${terminalId}`,
       kind: 'system-alert',
       severity: 'error',
-      badge: '提单中断',
+      badge: pick({ es: 'Envío interrumpido', en: 'Handoff Interrupted', zh: '提单中断' }),
       title: entry.title,
-      reason: '提单终端已提前关闭且未检测到新 Issue，可能因 CLI 报错、网络中断或误关终端导致。',
+      reason: pick({
+        es: 'La terminal de creación de Issue se cerró sin generar un Issue nuevo (posible error de CLI, red o cierre manual).',
+        en: 'Handoff terminal closed before creating an Issue (possible CLI/network error or manual close).',
+        zh: '提单终端已提前关闭且未检测到新 Issue，可能因 CLI 报错、网络中断或误关终端导致。'
+      }),
       updatedAt: entry.exitedAt,
       canDismiss: true,
       retryTitle: entry.title
@@ -525,9 +629,13 @@ export async function loadBoardSnapshot(
       id: `local-exited-${terminalId}`,
       kind: 'system-alert',
       severity: 'error',
-      badge: '本地直改中断',
+      badge: pick({ es: 'Cambio local interrumpido', en: 'Local Edit Interrupted', zh: '本地直改中断' }),
       title: entry.title,
-      reason: '本地直改终端已提前关闭且未完成收尾，已自动清理本地锁。请检查本地改动或重新发起。',
+      reason: pick({
+        es: 'La terminal de cambio local se cerró antes de finalizar; se limpió el bloqueo local. Revisá tus cambios o reintentá.',
+        en: 'Local direct-edit terminal closed early; local lock was cleaned up. Check local diff or retry.',
+        zh: '本地直改终端已提前关闭且未完成收尾，已自动清理本地锁。请检查本地改动或重新发起。'
+      }),
       updatedAt: entry.exitedAt,
       canDismiss: true,
       retryTitle: entry.title,
@@ -570,6 +678,62 @@ export async function loadBoardSnapshot(
     }
   }
 
+  const activeRepairRows = ledgerRows.filter(
+    (r) => r.status === 'running' || r.status === 'claimed' || r.attempt_status === 'running'
+  )
+  const trackedLocalKeys = new Set<string>()
+  const trackedHandoffKeys = new Set<string>()
+  for (const entry of pendingHandoffs.values()) {
+    if (normalizeComparablePath(entry.repoPath) !== normalizeComparablePath(repoPath)) continue
+    const targetSet = entry.sessionKind === 'local' ? trackedLocalKeys : trackedHandoffKeys
+    for (const k of [entry.terminalId, entry.paneKey, entry.orcaSessionId]) {
+      if (k) targetSet.add(k)
+    }
+  }
+
+  for (const agent of agentState.allAgents) {
+    const ownership = classifyAutopilotManagedSession({
+      agent: {
+        terminalId: agent.handle,
+        paneKey: agent.paneKey,
+        orcaSessionId: agent.orcaSessionId,
+        agent: agent.agent,
+        title: agent.title,
+        worktreeId: agent.worktreeId,
+        worktreePath: agent.worktreePath,
+        updatedAt: agent.updatedAt
+      },
+      repoPath,
+      activeRepairRows,
+      localLock: diskLocalLock,
+      trackedHandoffKeys,
+      trackedLocalKeys
+    })
+    if (!ownership) continue
+
+    const stability = evaluateManagedStability(agent)
+    if (
+      (agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'permission') &&
+      stability.stable
+    ) {
+      const titleOverride =
+        ownership.kind === 'repair'
+          ? `#${ownership.row.issue_number} ${ownership.row.title}`
+          : ownership.kind === 'local' && ownership.lock
+            ? ownership.lock.title
+            : undefined
+      const questionItem = await buildExplicitWaitQuestion({
+        resolved: agent,
+        titleOverride,
+        runner
+      })
+      allQuestions.push(questionItem)
+      if (questionItem.terminalId) {
+        questionsByHandle.set(questionItem.terminalId, questionItem)
+      }
+    }
+  }
+
   const hasMatchingNewIssueByTitle = (entry: PendingHandoff): boolean => {
     const existingSet = entry.existingIssueNumbers ? new Set(entry.existingIssueNumbers) : null
     const targetTitle = entry.title.trim().toLowerCase()
@@ -583,7 +747,7 @@ export async function loadBoardSnapshot(
   }
 
   for (const [terminalId, entry] of pendingHandoffs.entries()) {
-    if (entry.repoPath !== repoPath) continue
+    if (normalizeComparablePath(entry.repoPath) !== normalizeComparablePath(repoPath)) continue
     if (entry.exitedWithoutIssue) {
       if (entry.sessionKind === 'local') {
         pushLocalExitAlert(terminalId, entry)
@@ -679,7 +843,11 @@ export async function loadBoardSnapshot(
           issueNumber: null,
           title: entry.title,
           url: '',
-          statusLabel: `本地直改中 (${entry.agent})`,
+          statusLabel: pick({
+            es: `Cambio local (${entry.agent})`,
+            en: `Local edit (${entry.agent})`,
+            zh: `本地直改中 (${entry.agent})`
+          }),
           updatedAt: entry.startedAt
         })
         continue
@@ -707,36 +875,53 @@ export async function loadBoardSnapshot(
         }
 
         if (lockStillExists || outputNeedsAttention) {
-          if (!output && effectiveHandle) {
-            const screenText = await readTerminalText(effectiveHandle, runner)
-            if (screenText) output = screenText
-          }
-          const existingQuestion = questionsByHandle.get(effectiveHandle)
-          if (existingQuestion) {
-            existingQuestion.title = entry.title
-          } else {
-            const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
-              id: `agent-${effectiveHandle}`,
-              kind: 'agent-question',
-              title: entry.title,
-              question: output
-                ? extractTerminalQuestion(output)
-                : '本地直改会话已暂停但尚未完成收尾（本地锁未释放），请查看终端输出并回复或继续。',
-              terminalId: effectiveHandle,
-              workspaceId: resolved?.worktreeId || '',
-              agentName: entry.agent,
-              state: 'waiting',
-              updatedAt: new Date(resolved?.updatedAt || now).toISOString()
+          const localStable = resolved ? evaluateManagedStability(resolved).stable : true
+          if (localStable) {
+            if (!output && effectiveHandle) {
+              const screenText = await readTerminalText(effectiveHandle, runner)
+              if (screenText) output = screenText
             }
-            allQuestions.push(questionItem)
-            questionsByHandle.set(effectiveHandle, questionItem)
+            const existingQuestion = questionsByHandle.get(effectiveHandle)
+            if (existingQuestion) {
+              existingQuestion.title = entry.title
+            } else {
+              const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
+                id: `agent-${effectiveHandle}`,
+                kind: 'agent-question',
+                title: entry.title,
+                question: output
+                  ? extractTerminalQuestion(output)
+                  : pick({
+                      es: 'La sesión local está en pausa con el bloqueo aún activo; revisá la terminal y respondé o continuá.',
+                      en: 'Local session paused before releasing lock; inspect terminal output and reply or continue.',
+                      zh: '本地直改会话已暂停但尚未完成收尾（本地锁未释放），请查看终端输出并回复或继续。'
+                    }),
+                terminalId: effectiveHandle,
+                workspaceId: resolved?.worktreeId || '',
+                agentName: entry.agent,
+                state: 'waiting',
+                updatedAt: new Date(resolved?.updatedAt || now).toISOString()
+              }
+              allQuestions.push(questionItem)
+              questionsByHandle.set(effectiveHandle, questionItem)
+            }
           }
           activeHandoffs.push({
             id: `local-${effectiveHandle}`,
             issueNumber: null,
             title: entry.title,
             url: '',
-            statusLabel: `本地直改等待确认 (${entry.agent})`,
+            statusLabel: localStable
+              ? pick({
+                  es: `Cambio local esperando (${entry.agent})`,
+                  en: `Local edit waiting (${entry.agent})`,
+                  zh: `本地直改等待确认 (${entry.agent})`
+                })
+              : pick({
+                  es: `Cambio local (${entry.agent})`,
+                  en: `Local edit (${entry.agent})`,
+                  zh: `本地直改中 (${entry.agent})`
+                }),
             updatedAt: new Date(resolved?.updatedAt || entry.startedMs).toISOString()
           })
           continue
@@ -747,11 +932,23 @@ export async function loadBoardSnapshot(
         continue
       }
 
-      const waitingLocal = state === 'waiting' || state === 'blocked' || state === 'permission'
+      const rawWaitingLocal = state === 'waiting' || state === 'blocked' || state === 'permission'
+      const localWaitStable = resolved ? evaluateManagedStability(resolved).stable : true
+      const waitingLocal = rawWaitingLocal && localWaitStable
       if (waitingLocal) {
         const existingQuestion = questionsByHandle.get(effectiveHandle)
         if (existingQuestion) {
           existingQuestion.title = entry.title
+        } else if (resolved) {
+          const questionItem = await buildExplicitWaitQuestion({
+            resolved,
+            titleOverride: entry.title,
+            runner
+          })
+          allQuestions.push(questionItem)
+          if (questionItem.terminalId) {
+            questionsByHandle.set(questionItem.terminalId, questionItem)
+          }
         }
       }
 
@@ -783,12 +980,20 @@ export async function loadBoardSnapshot(
         const stallMinutes = Math.floor((now - (entry.lastActivityMs ?? entry.startedMs)) / 60_000)
         const tail = latestPreview
           ? extractTerminalQuestion(latestPreview)
-          : '终端长时间无新输出，可以直接回复催促或检查终端状态。'
+          : pick({
+              es: 'Sin salida nueva hace rato; podés responder o revisar la terminal.',
+              en: 'No new terminal output for a while; reply or inspect terminal.',
+              zh: '终端长时间无新输出，可以直接回复催促或检查终端状态。'
+            })
         const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
           id: `agent-${effectiveHandle}`,
           kind: 'agent-question',
           title: entry.title,
-          question: `本地直改任务已超过 ${stallMinutes} 分钟无新输出，可能已卡住：\n${tail}`,
+          question: pick({
+            es: `Cambio local sin salida nueva hace ${stallMinutes} min:\n${tail}`,
+            en: `Local task has had no output for ${stallMinutes}m:\n${tail}`,
+            zh: `本地直改任务已超过 ${stallMinutes} 分钟无新输出，可能已卡住：\n${tail}`
+          }),
           terminalId: effectiveHandle,
           workspaceId: resolved?.worktreeId || '',
           agentName: entry.agent,
@@ -805,10 +1010,22 @@ export async function loadBoardSnapshot(
         title: entry.title,
         url: '',
         statusLabel: waitingLocal
-          ? `本地直改等待确认 (${entry.agent})`
+          ? pick({
+              es: `Cambio local esperando (${entry.agent})`,
+              en: `Local edit waiting (${entry.agent})`,
+              zh: `本地直改等待确认 (${entry.agent})`
+            })
           : isStalled
-            ? `本地直改可能卡住 (${entry.agent})`
-            : `本地直改中 (${entry.agent})`,
+            ? pick({
+                es: `Cambio local demorado (${entry.agent})`,
+                en: `Local edit stalled (${entry.agent})`,
+                zh: `本地直改可能卡住 (${entry.agent})`
+              })
+            : pick({
+                es: `Cambio local (${entry.agent})`,
+                en: `Local edit (${entry.agent})`,
+                zh: `本地直改中 (${entry.agent})`
+              }),
         updatedAt: new Date(resolved?.updatedAt || entry.startedMs).toISOString()
       })
       continue
@@ -828,7 +1045,11 @@ export async function loadBoardSnapshot(
         issueNumber: null,
         title: entry.title,
         url: '',
-        statusLabel: `Skill 整理提单中 (${entry.agent})`,
+        statusLabel: pick({
+          es: `Redactando Issue (${entry.agent})`,
+          en: `Drafting Issue (${entry.agent})`,
+          zh: `Skill 整理提单中 (${entry.agent})`
+        }),
         updatedAt: entry.startedAt
       })
       continue
@@ -871,24 +1092,27 @@ export async function loadBoardSnapshot(
         continue
       }
 
-      // Agent finished its turn without creating an Issue -> waiting for user confirmation!
-      const existingQuestion = questionsByHandle.get(effectiveHandle)
-      if (existingQuestion) {
-        existingQuestion.title = entry.title
-      } else {
-        const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
-          id: `agent-${effectiveHandle}`,
-          kind: 'agent-question',
-          title: entry.title,
-          question: extractTerminalQuestion(output),
-          terminalId: effectiveHandle,
-          workspaceId: resolved?.worktreeId || '',
-          agentName: entry.agent,
-          state: 'waiting',
-          updatedAt: new Date(resolved?.updatedAt || now).toISOString()
+      // Agent finished its turn without creating an Issue -> waiting for user confirmation once stable!
+      const handoffDoneStable = resolved ? evaluateManagedStability(resolved).stable : true
+      if (handoffDoneStable) {
+        const existingQuestion = questionsByHandle.get(effectiveHandle)
+        if (existingQuestion) {
+          existingQuestion.title = entry.title
+        } else {
+          const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
+            id: `agent-${effectiveHandle}`,
+            kind: 'agent-question',
+            title: entry.title,
+            question: extractTerminalQuestion(output),
+            terminalId: effectiveHandle,
+            workspaceId: resolved?.worktreeId || '',
+            agentName: entry.agent,
+            state: 'waiting',
+            updatedAt: new Date(resolved?.updatedAt || now).toISOString()
+          }
+          allQuestions.push(questionItem)
+          questionsByHandle.set(effectiveHandle, questionItem)
         }
-        allQuestions.push(questionItem)
-        questionsByHandle.set(effectiveHandle, questionItem)
       }
 
       activeHandoffs.push({
@@ -896,18 +1120,40 @@ export async function loadBoardSnapshot(
         issueNumber: null,
         title: entry.title,
         url: '',
-        statusLabel: `Skill 等待确认 (${entry.agent})`,
+        statusLabel: handoffDoneStable
+          ? pick({
+              es: `Esperando confirmación (${entry.agent})`,
+              en: `Awaiting confirmation (${entry.agent})`,
+              zh: `Skill 等待确认 (${entry.agent})`
+            })
+          : pick({
+              es: `Redactando Issue (${entry.agent})`,
+              en: `Drafting Issue (${entry.agent})`,
+              zh: `Skill 整理提单中 (${entry.agent})`
+            }),
         updatedAt: new Date(resolved?.updatedAt || entry.startedMs).toISOString()
       })
       continue
     }
 
-    const waitingConfirmation =
+    const rawWaitingConfirmation =
       state === 'waiting' || state === 'blocked' || state === 'permission'
+    const handoffWaitStable = resolved ? evaluateManagedStability(resolved).stable : true
+    const waitingConfirmation = rawWaitingConfirmation && handoffWaitStable
     if (waitingConfirmation) {
       const existingQuestion = questionsByHandle.get(effectiveHandle)
       if (existingQuestion) {
         existingQuestion.title = entry.title
+      } else if (resolved) {
+        const questionItem = await buildExplicitWaitQuestion({
+          resolved,
+          titleOverride: entry.title,
+          runner
+        })
+        allQuestions.push(questionItem)
+        if (questionItem.terminalId) {
+          questionsByHandle.set(questionItem.terminalId, questionItem)
+        }
       }
     }
 
@@ -940,12 +1186,20 @@ export async function loadBoardSnapshot(
       const stallMinutes = Math.floor((now - (entry.lastActivityMs ?? entry.startedMs)) / 60_000)
       const tail = latestPreview
         ? extractTerminalQuestion(latestPreview)
-        : '终端长时间无新输出，可以直接回复催促或检查终端状态。'
+        : pick({
+            es: 'Sin salida nueva hace rato; podés responder o revisar la terminal.',
+            en: 'No new terminal output for a while; reply or inspect terminal.',
+            zh: '终端长时间无新输出，可以直接回复催促或检查终端状态。'
+          })
       const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
         id: `agent-${effectiveHandle}`,
         kind: 'agent-question',
         title: entry.title,
-        question: `提单任务已超过 ${stallMinutes} 分钟无新输出，可能已卡住：\n${tail}`,
+        question: pick({
+          es: `Creación de Issue sin salida nueva hace ${stallMinutes} min:\n${tail}`,
+          en: `Issue handoff has had no output for ${stallMinutes}m:\n${tail}`,
+          zh: `提单任务已超过 ${stallMinutes} 分钟无新输出，可能已卡住：\n${tail}`
+        }),
         terminalId: effectiveHandle,
         workspaceId: resolved?.worktreeId || '',
         agentName: entry.agent,
@@ -962,10 +1216,22 @@ export async function loadBoardSnapshot(
       title: entry.title,
       url: '',
       statusLabel: waitingConfirmation
-        ? `Skill 等待确认 (${entry.agent})`
+        ? pick({
+            es: `Esperando confirmación (${entry.agent})`,
+            en: `Awaiting confirmation (${entry.agent})`,
+            zh: `Skill 等待确认 (${entry.agent})`
+          })
         : isStalled
-          ? `Skill 可能卡住 (${entry.agent})`
-          : `Skill 整理提单中 (${entry.agent})`,
+          ? pick({
+              es: `Redacción demorada (${entry.agent})`,
+              en: `Handoff stalled (${entry.agent})`,
+              zh: `Skill 可能卡住 (${entry.agent})`
+            })
+          : pick({
+              es: `Redactando Issue (${entry.agent})`,
+              en: `Drafting Issue (${entry.agent})`,
+              zh: `Skill 整理提单中 (${entry.agent})`
+            }),
       updatedAt: entry.startedAt
     })
   }
@@ -983,7 +1249,13 @@ export async function loadBoardSnapshot(
     if (now - agent.updatedAt > DISCOVERED_HANDOFF_MAX_AGE_MS) continue
 
     const effectiveHandle = agent.handle
-    const displayTitle = agent.title || 'Skill 规范提单任务'
+    const displayTitle =
+      agent.title ||
+      pick({
+        es: 'Redacción guiada de Issue',
+        en: 'Guided Issue handoff',
+        zh: 'Skill 规范提单任务'
+      })
 
     if (agent.state === 'done' || agent.state === 'idle') {
       let output = [agent.lastAssistantMessage, agent.preview].filter(Boolean).join('\n')
@@ -1007,7 +1279,8 @@ export async function loadBoardSnapshot(
       }
       if (created) continue
 
-      if (!questionsByHandle.has(effectiveHandle)) {
+      const discoveredDoneStable = evaluateManagedStability(agent).stable
+      if (discoveredDoneStable && !questionsByHandle.has(effectiveHandle)) {
         const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
           id: `agent-${effectiveHandle}`,
           kind: 'agent-question',
@@ -1028,14 +1301,25 @@ export async function loadBoardSnapshot(
         issueNumber: null,
         title: displayTitle,
         url: '',
-        statusLabel: `Skill 等待确认 (${agent.agent})`,
+        statusLabel: discoveredDoneStable
+          ? pick({
+              es: `Esperando confirmación (${agent.agent})`,
+              en: `Awaiting confirmation (${agent.agent})`,
+              zh: `Skill 等待确认 (${agent.agent})`
+            })
+          : pick({
+              es: `Redactando Issue (${agent.agent})`,
+              en: `Drafting Issue (${agent.agent})`,
+              zh: `Skill 整理提单中 (${agent.agent})`
+            }),
         updatedAt: new Date(agent.updatedAt).toISOString()
       })
       continue
     }
 
     const waitingConfirmation =
-      agent.state === 'waiting' || agent.state === 'blocked' || agent.state === 'permission'
+      (agent.state === 'waiting' || agent.state === 'blocked' || agent.state === 'permission') &&
+      evaluateManagedStability(agent).stable
     const isStalled =
       !waitingConfirmation && now - agent.updatedAt >= HANDOFF_STALL_TIMEOUT_MS
     if (isStalled && !questionsByHandle.has(effectiveHandle)) {
@@ -1047,7 +1331,11 @@ export async function loadBoardSnapshot(
         id: `agent-${effectiveHandle}`,
         kind: 'agent-question',
         title: displayTitle,
-        question: `提单任务已超过 ${stallMinutes} 分钟无新输出，可能已卡住：\n${tail}`,
+        question: pick({
+          es: `Creación de Issue sin salida nueva hace ${stallMinutes} min:\n${tail}`,
+          en: `Issue handoff has had no output for ${stallMinutes}m:\n${tail}`,
+          zh: `提单任务已超过 ${stallMinutes} 分钟无新输出，可能已卡住：\n${tail}`
+        }),
         terminalId: effectiveHandle,
         workspaceId: agent.worktreeId,
         agentName: agent.agent,
@@ -1064,27 +1352,44 @@ export async function loadBoardSnapshot(
       title: displayTitle,
       url: '',
       statusLabel: waitingConfirmation
-        ? `Skill 等待确认 (${agent.agent})`
+        ? pick({
+            es: `Esperando confirmación (${agent.agent})`,
+            en: `Awaiting confirmation (${agent.agent})`,
+            zh: `Skill 等待确认 (${agent.agent})`
+          })
         : isStalled
-          ? `Skill 可能卡住 (${agent.agent})`
-          : `Skill 整理提单中 (${agent.agent})`,
+          ? pick({
+              es: `Redacción demorada (${agent.agent})`,
+              en: `Handoff stalled (${agent.agent})`,
+              zh: `Skill 可能卡住 (${agent.agent})`
+            })
+          : pick({
+              es: `Redactando Issue (${agent.agent})`,
+              en: `Drafting Issue (${agent.agent})`,
+              zh: `Skill 整理提单中 (${agent.agent})`
+            }),
       updatedAt: new Date(agent.updatedAt).toISOString()
     })
   }
 
   // Detect Autopilot repair workers that stopped in done/idle asking plain-text questions without a receipt
-  const activeRepairRows = ledgerRows.filter(
-    (r) => r.status === 'running' || r.status === 'claimed' || r.attempt_status === 'running'
-  )
-  const matchActiveRepairRow = (agent: ResolvedOrcaAgent) =>
-    activeRepairRows.find(
-      (r) =>
-        (r.orca_worktree_id && agent.worktreeId && r.orca_worktree_id === agent.worktreeId) ||
-        (r.worktree_path &&
-          agent.worktreePath &&
-          resolve(r.worktree_path) === resolve(agent.worktreePath)) ||
-        agent.title.includes(`#${r.issue_number}`)
-    )
+  const matchActiveRepairRow = (agent: ResolvedOrcaAgent) => {
+    const ownership = classifyAutopilotManagedSession({
+      agent: {
+        terminalId: agent.handle,
+        paneKey: agent.paneKey,
+        orcaSessionId: agent.orcaSessionId,
+        agent: agent.agent,
+        title: agent.title,
+        worktreeId: agent.worktreeId,
+        worktreePath: agent.worktreePath,
+        updatedAt: agent.updatedAt
+      },
+      repoPath,
+      activeRepairRows
+    })
+    return ownership?.kind === 'repair' ? ownership.row : undefined
+  }
 
   if (activeRepairRows.length > 0) {
     for (const agent of agentState.allAgents) {
@@ -1095,6 +1400,7 @@ export async function loadBoardSnapshot(
 
       const matchedRow = matchActiveRepairRow(agent)
       if (!matchedRow) continue
+      if (!evaluateManagedStability(agent).stable) continue
 
       let output = [agent.lastAssistantMessage, agent.preview].filter(Boolean).join('\n')
       if (!hasAutopilotReceipt(output) && agent.handle) {
@@ -1121,7 +1427,8 @@ export async function loadBoardSnapshot(
     }
   }
 
-  // Also discover manually launched local Agent sessions in the primary repoPath
+  // Passively display active manually launched local Agent sessions in the primary repoPath
+  // under `inProgress` only; never enqueue unmanaged manual sessions into `needsYou`.
   const normalizedRepoPath = resolve(repoPath)
   for (const agent of agentState.allAgents) {
     if (!agent.terminalConnected) continue
@@ -1136,82 +1443,40 @@ export async function loadBoardSnapshot(
     if (matchActiveRepairRow(agent)) continue
     if (agent.worktreePath && resolve(agent.worktreePath) !== normalizedRepoPath) continue
     if (now - agent.updatedAt > DISCOVERED_HANDOFF_MAX_AGE_MS) continue
+    if (agent.state === 'done' || agent.state === 'idle') continue
 
     const effectiveHandle = agent.handle
-    const displayTitle = agent.title || `本地开发会话 (${agent.agent})`
-
-    if (agent.state === 'done' || agent.state === 'idle') {
-      let output = [agent.lastAssistantMessage, agent.preview].filter(Boolean).join('\n')
-      if (!output && effectiveHandle) {
-        const screenText = await readTerminalText(effectiveHandle, runner)
-        if (screenText) output = screenText
-      }
-      if (!looksLikeLocalAttentionNeeded(output)) continue
-
-      if (!questionsByHandle.has(effectiveHandle)) {
-        const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
-          id: `agent-${effectiveHandle}`,
-          kind: 'agent-question',
-          title: displayTitle,
-          question: extractTerminalQuestion(output),
-          terminalId: effectiveHandle,
-          workspaceId: agent.worktreeId,
-          agentName: agent.agent,
-          state: 'waiting',
-          updatedAt: new Date(agent.updatedAt).toISOString()
-        }
-        allQuestions.push(questionItem)
-        questionsByHandle.set(effectiveHandle, questionItem)
-      }
-
-      activeHandoffs.push({
-        id: `local-${effectiveHandle}`,
-        issueNumber: null,
-        title: displayTitle,
-        url: '',
-        statusLabel: `本地会话需确认 (${agent.agent})`,
-        updatedAt: new Date(agent.updatedAt).toISOString()
+    const displayTitle =
+      agent.title ||
+      pick({
+        es: `Sesión local (${agent.agent})`,
+        en: `Local session (${agent.agent})`,
+        zh: `本地开发会话 (${agent.agent})`
       })
-      continue
-    }
 
     const waitingLocal =
       agent.state === 'waiting' || agent.state === 'blocked' || agent.state === 'permission'
-    const isStalled =
-      !waitingLocal && now - agent.updatedAt >= HANDOFF_STALL_TIMEOUT_MS
-    if (isStalled && !questionsByHandle.has(effectiveHandle)) {
-      const stallMinutes = Math.floor((now - agent.updatedAt) / 60_000)
-      const tail = extractTerminalQuestion(
-        [agent.lastAssistantMessage, agent.preview].filter(Boolean).join('\n')
-      )
-      const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
-        id: `agent-${effectiveHandle}`,
-        kind: 'agent-question',
-        title: displayTitle,
-        question: `本地会话已超过 ${stallMinutes} 分钟无新输出，可能已卡住：\n${tail}`,
-        terminalId: effectiveHandle,
-        workspaceId: agent.worktreeId,
-        agentName: agent.agent,
-        state: 'waiting',
-        updatedAt: new Date(agent.updatedAt).toISOString()
-      }
-      allQuestions.push(questionItem)
-      questionsByHandle.set(effectiveHandle, questionItem)
-    }
-
     activeHandoffs.push({
       id: `local-${effectiveHandle}`,
       issueNumber: null,
       title: displayTitle,
       url: '',
       statusLabel: waitingLocal
-        ? `本地会话等待确认 (${agent.agent})`
-        : isStalled
-          ? `本地会话可能卡住 (${agent.agent})`
-          : `本地会话中 (${agent.agent})`,
+        ? pick({
+            es: `Sesión local esperando (${agent.agent})`,
+            en: `Local session waiting (${agent.agent})`,
+            zh: `本地会话等待确认 (${agent.agent})`
+          })
+        : pick({
+            es: `Sesión local activa (${agent.agent})`,
+            en: `Local session active (${agent.agent})`,
+            zh: `本地会话中 (${agent.agent})`
+          }),
       updatedAt: new Date(agent.updatedAt).toISOString()
     })
   }
+
+  attentionTracker.prune(managedSessionKeys)
 
   const healthAlerts = buildSystemHealthAlerts({
     repository: autopilot?.repository || repository,
@@ -1276,7 +1541,13 @@ export async function submitIssueFromTui(params: {
   const runner = params.runner ?? defaultRunner
   const title = params.title.trim()
   if (!title) {
-    throw new Error('请输入任务标题或问题描述')
+    throw new Error(
+      pick({
+        es: 'Ingresá un título o descripción de la tarea',
+        en: 'Please enter a task title or description',
+        zh: '请输入任务标题或问题描述'
+      })
+    )
   }
 
   const savedAttachments = params.savedAttachments ?? []
@@ -1350,7 +1621,11 @@ export async function submitIssueFromTui(params: {
       throw new Error(
         launchRes.stderr.trim() ||
           launchRes.stdout.trim() ||
-          '无法通过 Orca 启动本地直改 Agent，请确认 Orca 正在运行'
+          pick({
+            es: 'No se pudo iniciar el agente de cambio local en Orca; verificá que Orca esté abierto',
+            en: 'Failed to launch local direct-edit Agent via Orca; ensure Orca is running',
+            zh: '无法通过 Orca 启动本地直改 Agent，请确认 Orca 正在运行'
+          })
       )
     }
 
@@ -1411,7 +1686,11 @@ export async function submitIssueFromTui(params: {
         ? [
             params.details?.trim() || '',
             '',
-            '本地附件路径：',
+            pick({
+              es: 'Rutas de adjuntos locales:',
+              en: 'Local attachment paths:',
+              zh: '本地附件路径：'
+            }),
             ...savedAttachments.map((a) => `- ${a.path} (${a.name})`)
           ]
             .filter(Boolean)
@@ -1468,7 +1747,11 @@ export async function submitIssueFromTui(params: {
     throw new Error(
       launchRes.stderr.trim() ||
         launchRes.stdout.trim() ||
-        '无法通过 Orca 启动 Skill 提单 Agent，请确认 Orca 正在运行，或切换为「快速直提」模式'
+        pick({
+          es: 'No se pudo iniciar el agente en Orca; verificá que Orca esté corriendo o cambiá a modo «direct»',
+          en: 'Failed to launch Skill handoff Agent via Orca; ensure Orca is running or switch to "direct" mode',
+          zh: '无法通过 Orca 启动 Skill 提单 Agent，请确认 Orca 正在运行，或切换为「快速直提」模式'
+        })
     )
   }
 
@@ -1511,11 +1794,17 @@ export async function replyToAgentTerminal(
 ): Promise<void> {
   const baseText = message.trim()
   if (!baseText && attachments.length === 0) {
-    throw new Error('回复内容或附件不能为空')
+    throw new Error(
+      pick({
+        es: 'La respuesta o los adjuntos no pueden estar vacíos',
+        en: 'Reply message or attachments cannot be empty',
+        zh: '回复内容或附件不能为空'
+      })
+    )
   }
   const attachmentNote =
     attachments.length > 0
-      ? `\n附件路径：\n${attachments.map((a) => `- ${a.path}`).join('\n')}`
+      ? `\n${pick({ es: 'Adjuntos:', en: 'Attachments:', zh: '附件路径：' })}\n${attachments.map((a) => `- ${a.path}`).join('\n')}`
       : ''
   const payload = `${baseText}${attachmentNote}`.trim()
   const res = await runner(
@@ -1524,7 +1813,11 @@ export async function replyToAgentTerminal(
     { timeoutMs: 10_000 }
   )
   if (res.exitCode !== 0) {
-    throw new Error(res.stderr.trim() || res.stdout.trim() || '发送回复失败')
+    throw new Error(
+      res.stderr.trim() ||
+        res.stdout.trim() ||
+        pick({ es: 'Error al enviar la respuesta', en: 'Failed to send reply', zh: '发送回复失败' })
+    )
   }
 }
 
@@ -1539,7 +1832,13 @@ export async function runIssueAdminAction(
     (autopilot && autopilot.runtimeAdminPath) ||
     findBundledAutopilotAdmin(resolvePluginRootFromTui())
   if (!adminScript) {
-    throw new Error('未找到 autopilot_admin.py，请先安装 github-issue-autopilot')
+    throw new Error(
+      pick({
+        es: 'No se encontró autopilot_admin.py; verificá la instalación de github-issue-autopilot',
+        en: 'autopilot_admin.py not found; please install github-issue-autopilot first',
+        zh: '未找到 autopilot_admin.py，请先安装 github-issue-autopilot'
+      })
+    )
   }
   const res = await runner('python3', [
     adminScript,
@@ -1550,7 +1849,15 @@ export async function runIssueAdminAction(
     issueUrl
   ])
   if (res.exitCode !== 0) {
-    throw new Error(res.stderr.trim() || res.stdout.trim() || `执行 ${action} 失败`)
+    throw new Error(
+      res.stderr.trim() ||
+        res.stdout.trim() ||
+        pick({
+          es: `Falló la acción ${action}`,
+          en: `Failed to execute ${action}`,
+          zh: `执行 ${action} 失败`
+        })
+    )
   }
 }
 
@@ -1567,7 +1874,13 @@ export async function saveAgentConfig(params: {
     findBundledAutopilotAdmin(resolvePluginRootFromTui()) ||
     (existing && existing.runtimeAdminPath)
   if (!adminScript) {
-    throw new Error('未找到 autopilot_admin.py，请先确认已安装 github-issue-autopilot')
+    throw new Error(
+      pick({
+        es: 'No se encontró autopilot_admin.py; verificá la instalación de github-issue-autopilot',
+        en: 'autopilot_admin.py not found; please verify github-issue-autopilot installation',
+        zh: '未找到 autopilot_admin.py，请先确认已安装 github-issue-autopilot'
+      })
+    )
   }
   const normalizedAllowed = Array.from(
     new Set([
@@ -1585,9 +1898,21 @@ export async function saveAgentConfig(params: {
   })
   const res = await runner('python3', args, { timeoutMs: 45_000 })
   if (res.exitCode !== 0) {
-    throw new Error(res.stderr.trim() || res.stdout.trim() || '保存 Agent 配置失败')
+    throw new Error(
+      res.stderr.trim() ||
+        res.stdout.trim() ||
+        pick({
+          es: 'Error al guardar la configuración del agente',
+          en: 'Failed to save Agent configuration',
+          zh: '保存 Agent 配置失败'
+        })
+    )
   }
-  return `已更新执行 Agent 为 ${params.defaultAgent.trim()}（允许：${normalizedAllowed.join(', ')}）`
+  return pick({
+    es: `Agente predeterminado actualizado a ${params.defaultAgent.trim()} (permitidos: ${normalizedAllowed.join(', ')})`,
+    en: `Updated default Agent to ${params.defaultAgent.trim()} (allowed: ${normalizedAllowed.join(', ')})`,
+    zh: `已更新执行 Agent 为 ${params.defaultAgent.trim()}（允许：${normalizedAllowed.join(', ')}）`
+  })
 }
 
 export async function stopAutopilot(params: {
@@ -1600,7 +1925,13 @@ export async function stopAutopilot(params: {
     findBundledAutopilotAdmin(resolvePluginRootFromTui()) ||
     (existing && existing.runtimeAdminPath)
   if (!adminScript) {
-    throw new Error('未找到 autopilot_admin.py，请先确认已安装 github-issue-autopilot')
+    throw new Error(
+      pick({
+        es: 'No se encontró autopilot_admin.py; verificá la instalación de github-issue-autopilot',
+        en: 'autopilot_admin.py not found; please verify github-issue-autopilot installation',
+        zh: '未找到 autopilot_admin.py，请先确认已安装 github-issue-autopilot'
+      })
+    )
   }
   const res = await runner(
     'python3',
@@ -1608,9 +1939,21 @@ export async function stopAutopilot(params: {
     { timeoutMs: 30_000 }
   )
   if (res.exitCode !== 0) {
-    throw new Error(res.stderr.trim() || res.stdout.trim() || '暂停自动处理循环失败')
+    throw new Error(
+      res.stderr.trim() ||
+        res.stdout.trim() ||
+        pick({
+          es: 'Error al pausar el bucle de Autopilot',
+          en: 'Failed to pause Autopilot loop',
+          zh: '暂停自动处理循环失败'
+        })
+    )
   }
-  return '已暂停自动处理循环（保留状态，可随时重新开启）'
+  return pick({
+    es: 'Autopilot pausado (se conserva el estado y puede reactivarse en cualquier momento)',
+    en: 'Autopilot paused (state preserved; can be re-enabled anytime)',
+    zh: '已暂停自动处理循环（保留状态，可随时重新开启）'
+  })
 }
 
 export async function syncDivergedBranchFromTui(params: {
@@ -1634,7 +1977,11 @@ export async function syncDivergedBranchFromTui(params: {
       if (rebaseRes.exitCode === 0) {
         return {
           mode: 'auto-rebase',
-          message: `已自动将本地 ${branch} 变基同步到 ${remoteRef}`
+          message: pick({
+            es: `Rama local ${branch} sincronizada por rebase con ${remoteRef}`,
+            en: `Rebased local ${branch} onto ${remoteRef}`,
+            zh: `已自动将本地 ${branch} 变基同步到 ${remoteRef}`
+          })
         }
       }
       await runner('git', ['-C', params.repoPath, 'rebase', '--abort'], { timeoutMs: 5_000 })
@@ -1642,15 +1989,35 @@ export async function syncDivergedBranchFromTui(params: {
   }
 
   const agent = await resolvePreferredAgent(params.defaultAgent, runner)
-  const prompt = [
-    `当前仓库（${params.repoPath}）的本地分支 \`${branch}\` 与远端 \`${remoteRef}\` 分叉（本地领先 ${params.syncBranch.ahead} 个提交、落后 ${params.syncBranch.behind} 个提交）。`,
-    '请帮用户全自动安全同步，不要丢弃用户的任何未提交改动或本地提交：',
-    '1. 先检查 `git status` 与 `git log --left-right --oneline HEAD...origin/' + branch + '`。',
-    '2. 若有未提交改动先妥善保存（如 `git stash push -u`），再执行 `git fetch origin` 与 `git rebase origin/' + branch + '`（若不适合 rebase 可改用 `git merge origin/' + branch + '`）。',
-    '3. 逐一解决所有冲突，同时保留本地与远端的有效改动。',
-    '4. 冲突解完后恢复之前的暂存改动（如有），并运行仓库测试验证通过。',
-    '5. 若工作区干净且测试全部通过，把同步后的 `' + branch + '` 推送到 `origin`，让后续自动同步恢复正常；若遇到需要人工拍板的语义冲突，向用户简明说明。'
-  ].join('\n')
+  const prompt = pick({
+    es: [
+      `La rama local \`${branch}\` del repositorio (${params.repoPath}) divergió de \`${remoteRef}\` (${params.syncBranch.ahead} commit(s) adelante y ${params.syncBranch.behind} atrás).`,
+      'Sincronizá la rama de forma segura sin perder cambios locales ni commits propios:',
+      '1. Revisá `git status` y `git log --left-right --oneline HEAD...origin/' + branch + '`.',
+      '2. Si hay cambios sin commitear, guardalos con `git stash push -u`, luego ejecutá `git fetch origin` y `git rebase origin/' + branch + '` (o `git merge` si corresponde).',
+      '3. Resolvé conflictos preservando los cambios válidos de ambos lados.',
+      '4. Restaurá el stash si había y ejecutá los tests del repositorio.',
+      '5. Si todo pasa limpio, hacé `git push origin ' + branch + '`; si hay un conflicto semántico que requiera decisión del usuario, explicalo brevemente.'
+    ].join('\n'),
+    en: [
+      `Local branch \`${branch}\` in (${params.repoPath}) diverged from \`${remoteRef}\` (${params.syncBranch.ahead} ahead, ${params.syncBranch.behind} behind).`,
+      'Safely sync the branch without losing uncommitted edits or local commits:',
+      '1. Inspect `git status` and `git log --left-right --oneline HEAD...origin/' + branch + '`.',
+      '2. Stash uncommitted edits if any, then `git fetch origin` and `git rebase origin/' + branch + '` (or `git merge` when appropriate).',
+      '3. Resolve conflicts preserving valid local and remote changes.',
+      '4. Restore stashed edits and run repository tests.',
+      '5. Push `' + branch + '` to `origin` once clean and green; ask concisely if a semantic conflict needs a human call.'
+    ].join('\n'),
+    zh: [
+      `当前仓库（${params.repoPath}）的本地分支 \`${branch}\` 与远端 \`${remoteRef}\` 分叉（本地领先 ${params.syncBranch.ahead} 个提交、落后 ${params.syncBranch.behind} 个提交）。`,
+      '请帮用户全自动安全同步，不要丢弃用户的任何未提交改动或本地提交：',
+      '1. 先检查 `git status` 与 `git log --left-right --oneline HEAD...origin/' + branch + '`。',
+      '2. 若有未提交改动先妥善保存（如 `git stash push -u`），再执行 `git fetch origin` 与 `git rebase origin/' + branch + '`（若不适合 rebase 可改用 `git merge origin/' + branch + '`）。',
+      '3. 逐一解决所有冲突，同时保留本地与远端的有效改动。',
+      '4. 冲突解完后恢复之前的暂存改动（如有），并运行仓库测试验证通过。',
+      '5. 若工作区干净且测试全部通过，把同步后的 `' + branch + '` 推送到 `origin`，让后续自动同步恢复正常；若遇到需要人工拍板的语义冲突，向用户简明说明。'
+    ].join('\n')
+  })
 
   const launchRes = await runner(
     'orca',
@@ -1674,14 +2041,26 @@ export async function syncDivergedBranchFromTui(params: {
     throw new Error(
       launchRes.stderr.trim() ||
         launchRes.stdout.trim() ||
-        '无法启动 Agent 自动解冲突，请确认 Orca 正在运行'
+        pick({
+          es: 'No se pudo lanzar el agente para resolver conflictos; verificá que Orca esté corriendo',
+          en: 'Failed to launch Agent to resolve conflicts; ensure Orca is running',
+          zh: '无法启动 Agent 自动解冲突，请确认 Orca 正在运行'
+        })
     )
   }
 
   return {
     mode: 'agent-launched',
-    message: `已启动 ${agent} 自动合并 ${branch} 并解决冲突`
+    message: pick({
+      es: `Se inició ${agent} para fusionar ${branch} y resolver conflictos`,
+      en: `Launched ${agent} to merge ${branch} and resolve conflicts`,
+      zh: `已启动 ${agent} 自动合并 ${branch} 并解决冲突`
+    })
   }
+}
+
+function psSingleQuote(arg: string): string {
+  return `'${arg.replace(/'/g, "''")}'`
 }
 
 export async function openUrlInBrowser(
@@ -1689,6 +2068,15 @@ export async function openUrlInBrowser(
   runner: CommandRunner = defaultRunner
 ): Promise<void> {
   if (!url) return
+  if (process.platform === 'win32') {
+    if (!/^https?:\/\//i.test(url)) return
+    await runner(
+      'powershell',
+      ['-NoProfile', '-Command', `Start-Process -FilePath ${psSingleQuote(url)}`],
+      { timeoutMs: 5_000 }
+    )
+    return
+  }
   const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open'
   await runner(cmd, [url], { timeoutMs: 5_000 })
 }
@@ -1732,7 +2120,12 @@ function normalizePathCandidate(raw: string): string | null {
   if (!s) return null
   if (s.startsWith('file://')) {
     try {
-      s = fileURLToPath(s)
+      let urlStr = s
+      const winDriveMatch = /^file:\/\/\/?([A-Za-z](?:%3A|:).*)$/i.exec(urlStr)
+      if (winDriveMatch) {
+        urlStr = `file:///${winDriveMatch[1].replace(/%3A/i, ':').replace(/%5C/gi, '/').replace(/\\/g, '/')}`
+      }
+      s = fileURLToPath(urlStr)
     } catch {
       return null
     }
@@ -1751,6 +2144,18 @@ function isExistingRegularFile(filePath: string): boolean {
   } catch {
     return false
   }
+}
+
+function looksLikeWindowsPathPrefix(s: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\')
+}
+
+function unescapePathToken(raw: string): string {
+  if (looksLikeWindowsPathPrefix(raw)) {
+    // Preserve Windows backslash path separators while unescaping shell-escaped spaces/parens
+    return raw.replace(/\\([ ()[\]{}'"&;$`!#])/g, '$1')
+  }
+  return raw.replace(/\\(.)/g, '$1')
 }
 
 function tokenizeShellPaths(input: string): string[] | null {
@@ -1774,7 +2179,10 @@ function tokenizeShellPaths(input: string): string[] | null {
         quote = null
       } else if (ch === '\\' && i + 1 < input.length) {
         const next = input[i + 1]
-        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+        if (!looksLikeWindowsPathPrefix(current) && (next === '"' || next === '\\' || next === '$' || next === '`')) {
+          current += next
+          i += 1
+        } else if (looksLikeWindowsPathPrefix(current) && next === '"') {
           current += next
           i += 1
         } else {
@@ -1800,7 +2208,13 @@ function tokenizeShellPaths(input: string): string[] | null {
       continue
     }
     if (ch === '\\' && i + 1 < input.length) {
-      current += input[i + 1]
+      const next = input[i + 1]
+      if (looksLikeWindowsPathPrefix(current) && !/[ ()[\]{}'"&;$`!#]/.test(next)) {
+        current += ch
+        hasToken = true
+        continue
+      }
+      current += next
       i += 1
       hasToken = true
       continue
@@ -1821,7 +2235,7 @@ function parseSingleFilePath(candidate: string): string | null {
     (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) ||
     (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)
       ? trimmed.slice(1, -1)
-      : trimmed.replace(/\\(.)/g, '$1')
+      : unescapePathToken(trimmed)
   const normalized = normalizePathCandidate(unquoted)
   if (normalized && isExistingRegularFile(normalized)) {
     return normalized
@@ -1884,7 +2298,13 @@ function copyFilesToAttachmentDir(
   for (const filePath of filePaths) {
     const st = statSync(filePath)
     if (st.size > MAX_ATTACHMENT_BYTES) {
-      throw new Error(`文件 ${basename(filePath)} 超过 10MB 限制`)
+      throw new Error(
+        pick({
+          es: `El archivo ${basename(filePath)} supera el límite de 10 MB`,
+          en: `File ${basename(filePath)} exceeds 10MB limit`,
+          zh: `文件 ${basename(filePath)} 超过 10MB 限制`
+        })
+      )
     }
   }
   const repoSlug = basename(resolve(repoPath)).replace(/[^\w.-]+/g, '_') || 'project'
@@ -1942,12 +2362,57 @@ export async function captureClipboardAttachments(
   stateRoot = getAutopilotStateRoot(),
   runner: CommandRunner = defaultRunner
 ): Promise<SavedAttachment[]> {
-  if (process.platform !== 'darwin') return []
+  if (process.platform !== 'darwin' && process.platform !== 'win32') return []
   const repoSlug = basename(resolve(repoPath)).replace(/[^\w.-]+/g, '_') || 'project'
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const targetDir = join(stateRoot, 'attachments', repoSlug, stamp)
   mkdirSync(targetDir, { recursive: true })
   const outPath = join(targetDir, `clipboard-${Date.now()}.png`)
+
+  if (process.platform === 'win32') {
+    const psScript = `
+      Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+      $files = [System.Windows.Forms.Clipboard]::GetFileDropList()
+      if ($files -and $files.Count -gt 0) {
+        @{ kind = 'files'; paths = @($files) } | ConvertTo-Json -Compress
+        exit 0
+      }
+      $img = [System.Windows.Forms.Clipboard]::GetImage()
+      if ($img -ne $null) {
+        $out = ${psSingleQuote(outPath)}
+        $img.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
+        $img.Dispose()
+        @{ kind = 'image'; path = $out } | ConvertTo-Json -Compress
+        exit 0
+      }
+      $txt = [System.Windows.Forms.Clipboard]::GetText()
+      if ($txt -and $txt.Trim().Length -gt 0) {
+        @{ kind = 'text'; text = $txt } | ConvertTo-Json -Compress
+        exit 0
+      }
+      @{ kind = 'empty' } | ConvertTo-Json -Compress
+    `
+    const res = await runner('powershell', ['-NoProfile', '-STA', '-Command', psScript], { timeoutMs: 5_000 })
+    if (res.exitCode !== 0 || !res.stdout.trim()) return []
+    try {
+      const parsed = JSON.parse(res.stdout.trim()) as { kind?: string; paths?: unknown; path?: unknown; text?: unknown }
+      if (parsed.kind === 'files' && Array.isArray(parsed.paths)) {
+        const validFiles = parsed.paths.filter((p): p is string => typeof p === 'string' && isExistingRegularFile(p))
+        return copyFilesToAttachmentDir(repoPath, validFiles, stateRoot)
+      }
+      if (parsed.kind === 'image' && typeof parsed.path === 'string' && existsSync(parsed.path)) {
+        const st = statSync(parsed.path)
+        if (st.size === 0) return []
+        return [{ name: basename(parsed.path), mimeType: 'image/png', size: st.size, path: parsed.path }]
+      }
+      if (parsed.kind === 'text' && typeof parsed.text === 'string') {
+        return attachLocalFilePaths(repoPath, parsed.text, stateRoot)
+      }
+    } catch {
+      return []
+    }
+    return []
+  }
 
   // Use macOS JXA + AppKit NSPasteboard to inspect copied Finder files, images (PNG/TIFF/JPEG),
   // or local file path text in priority order without external dependencies.

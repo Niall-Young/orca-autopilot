@@ -36,10 +36,10 @@ An Orca plugin and pure-terminal console for unattended GitHub Issue autopilot: 
 ### 核心能力
 
 #### 1. 纯终端控制台 TUI（`orca-autopilot`）
-- **对话式底部输入框**：固定单行输入，长文本横向滚动，`Shift+Enter` 换行；支持 `Ctrl+V` 粘贴 macOS 剪贴板截图与拖入文件路径，附件以内联 `[Image #1]` / `[File #1]` 标识符展示，按 `Backspace` 可整块删除。
+- **对话式底部输入框**：固定单行输入，长文本横向滚动，`Shift+Enter` 换行；支持 `Ctrl+V` 粘贴 macOS / Windows 剪贴板截图与拖入文件路径，附件以内联 `[Image #1]` / `[File #1]` 标识符展示，按 `Backspace` 可整块删除。
 - **三模式提单/直改与类型切换**：默认以 `✓ handoff 规范提单` 唤起 `github-issue-handoff` 查重并套用模板；可点击底部状态栏或执行 `/direct` 切换为 `○ direct 快速直提`，或执行 `/local` 切换为 `⚡ local 本地直改`（不建 Issue/worktree/独立 Review，直接在当前分支新开单会话开发并自动 commit、rebase、push，同时写入本地直改锁防止与后台自动合并分叉）；按 `Shift+Tab` 或点击可在「新功能 / 修 Bug / 体验优化」间切换。
-- **内联斜杠命令**：输入 `/` 展开 Claude Code 风格命令菜单（`/bug`、`/feature`、`/polish`、`/handoff`、`/direct`、`/local`、`/lite`、`/agent`、`/refresh`、`/issues`、`/prs`、`/autopilot`、`/stop`、`/paste`、`/title`、`/clear`、`/quit`），其中 `/lite` 可一键切换后台单会话轻量模式省 Token，`/title`（或启动参数 `--title`）可自定义当前终端标签名称，顶部状态徽标支持一键暂停/恢复自动处理循环。
-- **双视图与「待处理」介入队列**：支持 Issues（进行中 / 已完成，含 `/local` 本地直改与主仓库手动本地会话，支持锁文件重启恢复）与 PRs（打开中 / 历史、CI 与冲突状态）切换；右侧「待处理」集中汇总 Agent 提问/权限审批、纯文字停顿追问、提单/本地直改中断或卡死告警、本地会话报错或未收尾停顿、待验收任务、本地分支分叉冲突（「一键自动合并」）以及 `gh` 鉴权/Autopilot 停摆告警，支持一键同意、回复（可附截图/文件）、重试/放弃、重新提单/重新直改与忽略。
+- **内联斜杠命令与多语言界面**：输入 `/` 展开 Claude Code 风格命令菜单（`/bug`、`/feature`、`/polish`、`/handoff`、`/direct`、`/local`、`/lite`、`/agent`、`/refresh`、`/issues`、`/prs`、`/autopilot`、`/stop`、`/paste`、`/title`、`/lang`、`/clear`、`/quit`），支持内置中文（`zh`）、英文（`en`）与西班牙语（`es`）界面及提单提示词（通过 `/lang` 实时切换或 `ORCA_AUTOPILOT_LANG` 指定），`/lite` 可一键切换后台单会话轻量模式省 Token，`/title`（或启动参数 `--title`）可自定义当前终端标签名称，顶部状态徽标支持一键暂停/恢复自动处理循环。
+- **双视图与「待处理」介入队列**：支持 Issues（进行中 / 已完成，含 `/local` 本地直改重启恢复与主仓库活跃手动本地会话）与 PRs（打开中 / 历史、CI 与冲突状态）切换；右侧「待处理」仅汇总 Autopilot 托管会话（Issue 修复、Skill 提单、`/local` 本地直改，不含手动普通会话）经瞬态防抖确认后的提问/权限审批、纯文字停顿追问、中断或卡死告警、本地直改未收尾停顿，以及待验收任务、本地分支分叉冲突（「一键自动合并」）与 `gh` 鉴权/Autopilot 停摆告警，支持一键同意、回复（可附截图/文件）、重试/放弃、重新提单/重新直改与忽略。
 
 #### 2. 无人值守 Autopilot 闭环
 - **隔离并发调度**：通过 Orca 原生 Automation 每 3 分钟无模型预检一次（仅协调器缺失时恢复），一次入账全部符合策略的 open Issue（含启用前积压），最多 3 个任务在 Orca 子 worktree 中并发执行，不修改用户当前工作树；本地分支领先远端或无上游时自动传入 `--base-branch`。
@@ -57,6 +57,7 @@ An Orca plugin and pure-terminal console for unattended GitHub Issue autopilot: 
 
 #### 环境要求
 
+- 支持 macOS、Linux 与 Windows（原生支持 PowerShell 启动、`.cmd` CLI 包装与剪贴板附件）
 - 正在运行的 Orca（状态栏插件需要 Orca **1.4.259** 或更高版本），以及至少一个可由 Orca 启动的 Agent（如 Codex、Claude、OMP）
 - 已登录认证的 GitHub CLI（`gh`）
 - Python 3，以及 Bun（推荐）或 Node.js >= 22
@@ -120,13 +121,14 @@ orca-autopilot update
 | :--- | :--- |
 | `Enter` / `Shift+Enter` | 提交需求 / 换行 |
 | `Shift+Tab` | 轮询切换 Issue 类型（新功能 / 修 Bug / 体验优化） |
-| `Ctrl+V` 或拖入文件 | 粘贴 macOS 剪贴板截图或附加文件（生成 `[Image #1]` / `[File #1]`） |
+| `Ctrl+V` 或拖入文件 | 粘贴 macOS / Windows 剪贴板截图或附加文件（生成 `[Image #1]` / `[File #1]`） |
 | `/bug` `/feature` `/polish` | 切换类型或直接附带描述提单 |
 | `/handoff` `/direct` `/local` | 切换「Skill 规范提单」「快速直提」与「本地直改（自动防分叉）」 |
 | `/lite` | 切换后台单会话轻量模式省 Token（`/lite on\|off`） |
 | `/agent` | 配置默认执行 Agent 与允许的 `agent:<id>` 覆盖列表 |
 | `/autopilot` `/stop` | 开启或暂停当前仓库的自动处理循环 |
 | `/title` | 自定义当前终端标签名称（`/title 新名称`，留空恢复默认 `Autopilot`；启动时也支持 `--title`） |
+| `/lang` | 切换控制台界面与提示词语言（`/lang zh\|en\|es`，也支持环境变量 `ORCA_AUTOPILOT_LANG`） |
 | `/issues` `/prs` `/refresh` `/quit` | 切换视图、手动刷新、退出控制台 |
 
 更多 TUI 交互细节见 [`orca-plugin/README.md`](orca-plugin/README.md)。
@@ -258,10 +260,10 @@ Plain-language request (TUI / Skill)
 ### Features
 
 #### 1. Pure-Terminal TUI Console (`orca-autopilot`)
-- **Chat-style persistent composer**: single-row input with horizontal scroll and `Shift+Enter` newlines; supports `Ctrl+V` macOS clipboard screenshot paste and dragged file paths as inline `[Image #1]` / `[File #1]` tokens deleted atomically with `Backspace`.
+- **Chat-style persistent composer**: single-row input with horizontal scroll and `Shift+Enter` newlines; supports `Ctrl+V` macOS / Windows clipboard screenshot paste and dragged file paths as inline `[Image #1]` / `[File #1]` tokens deleted atomically with `Backspace`.
 - **Three submission/dev modes & kind cycling**: defaults to `✓ handoff 规范提单` (deduplication + template enforcement via `github-issue-handoff`), switchable via the footer toggle or slash commands to `○ direct 快速直提` (`/direct`) or `⚡ local 本地直改` (`/local`, launching a single-session agent directly on the current local branch with automatic commit/rebase/push and a local-dev merge guard lock); press `Shift+Tab` or click to cycle through Feature / Bug / Polish.
-- **Inline slash commands**: type `/` for a Claude Code-style menu (`/bug`, `/feature`, `/polish`, `/handoff`, `/direct`, `/local`, `/lite`, `/agent`, `/refresh`, `/issues`, `/prs`, `/autopilot`, `/stop`, `/paste`, `/title`, `/clear`, `/quit`), including `/lite` to toggle single-session lite worker mode, `/title` (or `--title` on launch) to customize the terminal tab name, plus clickable header badges to pause or resume the autopilot loop.
-- **Dual views & Needs You queue**: switch between Issues (In Progress / Completed, including `/local` direct-dev sessions with lock-file restart recovery and manually opened local Agent sessions in the primary repo) and Pull Requests (Open / Merged & Closed with CI and conflict indicators); the Needs You pane aggregates agent questions/permission prompts, plain-text pauses, stalled or interrupted handoff/local-dev alerts, local session error or unfinished-lock pauses, manual-review tasks, diverged/conflicting local-branch alerts (with one-click auto-merge), and `gh` auth or stalled-Autopilot health alerts with one-click approve, reply (with attachments), retry/discard, resubmit/retry-local, and dismiss actions.
+- **Inline slash commands & multi-language UI**: type `/` for a Claude Code-style menu (`/bug`, `/feature`, `/polish`, `/handoff`, `/direct`, `/local`, `/lite`, `/agent`, `/refresh`, `/issues`, `/prs`, `/autopilot`, `/stop`, `/paste`, `/title`, `/lang`, `/clear`, `/quit`), with built-in Chinese (`zh`), English (`en`), and Spanish (`es`) UI and prompt localization (switchable live via `/lang` or `ORCA_AUTOPILOT_LANG`), `/lite` to toggle single-session lite worker mode, `/title` (or `--title` on launch) to customize the terminal tab name, plus clickable header badges to pause or resume the autopilot loop.
+- **Dual views & Needs You queue**: switch between Issues (In Progress / Completed, including `/local` direct-dev sessions with lock-file restart recovery and active manual local Agent sessions in the primary repo) and Pull Requests (Open / Merged & Closed with CI and conflict indicators); the Needs You pane aggregates debounced questions/permission prompts, plain-text pauses, stalled or interrupted alerts, and unfinished-lock pauses exclusively for Autopilot-managed sessions (Issue repair workers, Skill handoffs, and `/local` direct-dev sessions, excluding manual user sessions), plus manual-review tasks, diverged/conflicting local-branch alerts (with one-click auto-merge), and `gh` auth or stalled-Autopilot health alerts with one-click approve, reply (with attachments), retry/discard, resubmit/retry-local, and dismiss actions.
 
 #### 2. Unattended Autopilot Loop
 - **Isolated concurrent dispatch**: a native Orca Automation prechecks every 3 minutes with zero model turns when healthy, records all eligible open Issues (including backlog created before activation), and runs up to 3 tasks concurrently in Orca child worktrees without touching your active checkout; passes `--base-branch` automatically when the local branch is ahead of upstream or untracked.
@@ -279,6 +281,7 @@ Plain-language request (TUI / Skill)
 
 #### Prerequisites
 
+- macOS, Linux, or Windows (native PowerShell launch, `.cmd` CLI shims, and clipboard attachment support)
 - A running Orca instance (**1.4.259+** for the status-bar plugin) and at least one Agent Orca can launch (such as Codex, Claude, or OMP)
 - An authenticated GitHub CLI (`gh`)
 - Python 3, plus Bun (recommended) or Node.js >= 22
@@ -342,13 +345,14 @@ Launch `orca-autopilot`, type your request in the bottom composer, and press `En
 | :--- | :--- |
 | `Enter` / `Shift+Enter` | Submit request / insert newline |
 | `Shift+Tab` | Cycle Issue kind (Feature / Bug / Polish) |
-| `Ctrl+V` or drag files | Paste macOS clipboard screenshot or attach files as `[Image #1]` / `[File #1]` |
+| `Ctrl+V` or drag files | Paste macOS / Windows clipboard screenshot or attach files as `[Image #1]` / `[File #1]` |
 | `/bug` `/feature` `/polish` | Switch kind or submit directly with description |
 | `/handoff` `/direct` `/local` | Switch structured Skill handoff, fast direct Issue, or local direct-on-branch dev |
 | `/lite` | Toggle single-session lite worker mode to save tokens (`/lite on\|off`) |
 | `/agent` | Configure default execution Agent and allowed `agent:<id>` overrides |
 | `/autopilot` `/stop` | Start or pause the repository's autopilot loop |
 | `/title` | Customize the terminal tab title (`/title New Name`, empty to restore `Autopilot`; also supports `--title` on launch) |
+| `/lang` | Switch console UI and prompt language (`/lang zh\|en\|es`, or set `ORCA_AUTOPILOT_LANG`) |
 | `/issues` `/prs` `/refresh` `/quit` | Switch views, refresh data, or exit the console |
 
 See [`orca-plugin/README.md`](orca-plugin/README.md) for full TUI interaction details.
