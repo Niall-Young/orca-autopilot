@@ -678,3 +678,72 @@ test('syncBundledSkillsAndCli installs all four skills and CLI links for native 
     rmSync(temp, { recursive: true, force: true })
   }
 })
+
+test('findAutopilotConfigForRepo reads handoff_agent and buildAutopilotInstallArgs preserves or clears it', () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), 'autopilot-handoff-cfg-'))
+  try {
+    const repoDir = join(stateRoot, 'repo1')
+    mkdirSync(repoDir, { recursive: true })
+    writeFileSync(
+      join(repoDir, 'autopilot.json'),
+      JSON.stringify({
+        schema_version: 3,
+        state_db: 'state.sqlite3',
+        orca: {
+          default_agent: 'codex',
+          allowed_agents: ['codex'],
+          handoff_agent: 'claude'
+        },
+        repositories: [
+          {
+            repository: 'owner/handoff-demo',
+            repo_path: '/Users/demo/handoff-demo',
+            labels: ['agent-ready']
+          }
+        ]
+      }),
+      'utf8'
+    )
+
+    const found = findAutopilotConfigForRepo('/Users/demo/handoff-demo', 'owner/handoff-demo', stateRoot)
+    assert.equal(found?.defaultAgent, 'codex')
+    assert.deepEqual(found?.allowedAgents, ['codex'])
+    assert.equal(found?.handoffAgent, 'claude')
+
+    // Omitting handoffAgent preserves existing handoffAgent (e.g. /lite toggle or re-enable)
+    const preservedArgs = buildAutopilotInstallArgs({
+      adminScript: '/scripts/autopilot_admin.py',
+      repoPath: '/Users/demo/handoff-demo',
+      defaultAgent: 'codex',
+      allowedAgents: ['codex'],
+      workerMode: 'lite',
+      existing: found
+    })
+    assert.ok(preservedArgs.includes('--handoff-agent'))
+    assert.equal(preservedArgs[preservedArgs.indexOf('--handoff-agent') + 1], 'claude')
+
+    // Explicitly overriding handoffAgent updates the CLI flag
+    const updatedArgs = buildAutopilotInstallArgs({
+      adminScript: '/scripts/autopilot_admin.py',
+      repoPath: '/Users/demo/handoff-demo',
+      defaultAgent: 'codex',
+      allowedAgents: ['codex'],
+      handoffAgent: 'antigravity',
+      existing: found
+    })
+    assert.equal(updatedArgs[updatedArgs.indexOf('--handoff-agent') + 1], 'antigravity')
+
+    // Explicitly passing null clears handoffAgent (follow worktree default)
+    const clearedArgs = buildAutopilotInstallArgs({
+      adminScript: '/scripts/autopilot_admin.py',
+      repoPath: '/Users/demo/handoff-demo',
+      defaultAgent: 'codex',
+      allowedAgents: ['codex'],
+      handoffAgent: null,
+      existing: found
+    })
+    assert.equal(clearedArgs.includes('--handoff-agent'), false)
+  } finally {
+    rmSync(stateRoot, { recursive: true, force: true })
+  }
+})

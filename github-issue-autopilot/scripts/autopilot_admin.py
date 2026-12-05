@@ -220,9 +220,17 @@ def ledger_summary(path: Path) -> dict[str, Any]:
             connection.close()
 
 
+def normalize_handoff_agent(handoff_agent: str | None) -> str | None:
+    if handoff_agent is None:
+        return None
+    normalized = handoff_agent.strip()
+    return normalized or None
+
+
 def build_config(repo: Path, metadata: dict[str, Any], login: str, orca: str, label: str,
                  paths: dict[str, Path | str], default_agent: str,
                  allowed_agents: list[str], *,
+                 handoff_agent: str | None = None,
                  max_concurrent_workers: int = 3,
                  max_attempts: int = 2,
                  worker_timeout_seconds: int = 2700,
@@ -233,6 +241,14 @@ def build_config(repo: Path, metadata: dict[str, Any], login: str, orca: str, la
                  require_ci: bool = True,
                  sync_local_branch: bool = True,
                  worker_mode: str = "standard") -> dict[str, Any]:
+    normalized_handoff = normalize_handoff_agent(handoff_agent)
+    orca_config: dict[str, Any] = {
+        "cli": orca,
+        "default_agent": default_agent,
+        "allowed_agents": allowed_agents,
+        "handoff_agent": normalized_handoff,
+        "setup": "run",
+    }
     return {
         "schema_version": 3,
         "state_db": str(paths["database"]),
@@ -256,8 +272,7 @@ def build_config(repo: Path, metadata: dict[str, Any], login: str, orca: str, la
             "repository": metadata["nameWithOwner"], "repository_id": metadata["id"],
             "repo_path": str(repo), "author": login, "labels": [label],
         }],
-        "orca": {"cli": orca, "default_agent": default_agent,
-                 "allowed_agents": allowed_agents, "setup": "run"},
+        "orca": orca_config,
         "scheduler": {
             "backend": "orca-automation",
             "automation_id": None,
@@ -761,6 +776,7 @@ def restore_legacy_launch_agent(paths: dict[str, Path | str], was_loaded: bool) 
 
 def install(repo_path: Path, label: str, default_agent: str, allowed_agents: list[str],
             load: bool = True, *,
+            handoff_agent: str | None = None,
             max_concurrent_workers: int = 3,
             max_attempts: int = 2,
             worker_timeout_seconds: int = 2700,
@@ -778,12 +794,14 @@ def install(repo_path: Path, label: str, default_agent: str, allowed_agents: lis
     if not orca:
         raise AdminError("Orca CLI was not found")
     allowed_agents = list(dict.fromkeys([default_agent, *allowed_agents]))
+    normalized_handoff = normalize_handoff_agent(handoff_agent)
     metadata = repository_metadata(repo)
     login = login_result.stdout.strip()
     paths = build_paths(metadata["id"])
     config = build_config(
         repo, metadata, login, str(Path(orca).resolve()), label, paths,
         default_agent, allowed_agents,
+        handoff_agent=normalized_handoff,
         max_concurrent_workers=max_concurrent_workers,
         max_attempts=max_attempts,
         worker_timeout_seconds=worker_timeout_seconds,
@@ -870,7 +888,7 @@ def install(repo_path: Path, label: str, default_agent: str, allowed_agents: lis
             "scheduler": "orca-automation", "automation_id": identifier,
             "automation_enabled": load, "coordinator": coordinator,
             "legacy_launch_agent": legacy, "default_agent": default_agent,
-            "allowed_agents": allowed_agents}
+            "allowed_agents": allowed_agents, "handoff_agent": normalized_handoff}
 
 
 def marker(repo_path: Path) -> dict[str, Any]:
@@ -1140,6 +1158,8 @@ def parser() -> argparse.ArgumentParser:
     install_parser.add_argument("--agent", default="codex", help="repository default Orca agent ID")
     install_parser.add_argument("--allow-agent", action="append", default=[],
                                 help="additional agent:<id> label override allowed for this repository")
+    install_parser.add_argument("--handoff-agent", default=None,
+                                help="optional Orca agent ID used for TUI handoff Issue drafting (empty follows --agent)")
     install_parser.add_argument("--max-concurrent", type=int, default=3,
                                 help="maximum concurrent Orca workers (1-3)")
     install_parser.add_argument("--max-attempts", type=int, default=2,
@@ -1205,6 +1225,7 @@ def main() -> int:
             result = install(
                 args.repo_path, args.label, args.agent, args.allow_agent,
                 not (args.disabled or args.no_load),
+                handoff_agent=args.handoff_agent,
                 max_concurrent_workers=args.max_concurrent,
                 max_attempts=args.max_attempts,
                 worker_timeout_seconds=args.worker_timeout,

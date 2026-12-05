@@ -95,6 +95,7 @@ export type AutopilotConfigInfo = {
   runtimeAdminPath: string
   defaultAgent: string | null
   allowedAgents: string[]
+  handoffAgent: string | null
   label: string | null
   maxConcurrentWorkers: number | null
   maxAttempts: number | null
@@ -185,7 +186,7 @@ export function findAutopilotConfigForRepo(
           require_ci?: boolean
           worker_mode?: string
         }
-        orca?: { default_agent?: string; allowed_agents?: string[] }
+        orca?: { default_agent?: string; allowed_agents?: string[]; handoff_agent?: string | null }
         scheduler?: { backend?: string; automation_id?: string }
         repositories?: Array<{ repository?: string; repo_path?: string; labels?: string[] }>
       }
@@ -206,6 +207,10 @@ export function findAutopilotConfigForRepo(
           : defaultAgent
             ? [defaultAgent]
             : []
+        const handoffAgent =
+          typeof raw.orca?.handoff_agent === 'string' && raw.orca.handoff_agent.trim()
+            ? raw.orca.handoff_agent.trim()
+            : null
         const publication =
           raw.policy?.publication === 'auto-merge' ||
           raw.policy?.publication === 'pr-only' ||
@@ -230,6 +235,7 @@ export function findAutopilotConfigForRepo(
           runtimeAdminPath: join(dir, 'runtime', 'autopilot_admin.py'),
           defaultAgent,
           allowedAgents,
+          handoffAgent,
           label: entry.labels?.[0]?.trim() || null,
           maxConcurrentWorkers:
             typeof raw.max_concurrent_workers === 'number' ? raw.max_concurrent_workers : null,
@@ -361,6 +367,7 @@ export function buildAutopilotInstallArgs(params: {
   repoPath: string
   defaultAgent: string
   allowedAgents?: string[]
+  handoffAgent?: string | null
   workerMode?: 'standard' | 'lite' | null
   existing?: AutopilotConfigInfo | null
 }): string[] {
@@ -382,6 +389,14 @@ export function buildAutopilotInstallArgs(params: {
   )
   for (const agentId of extraAllowed) {
     args.push('--allow-agent', agentId)
+  }
+
+  const effectiveHandoffAgent =
+    params.handoffAgent !== undefined
+      ? params.handoffAgent?.trim() || null
+      : existing?.handoffAgent?.trim() || null
+  if (effectiveHandoffAgent) {
+    args.push('--handoff-agent', effectiveHandoffAgent)
   }
 
   if (existing) {

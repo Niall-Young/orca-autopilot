@@ -125,7 +125,7 @@ orca-autopilot update
 | `/bug` `/feature` `/polish` | 切换类型或直接附带描述提单 |
 | `/handoff` `/direct` `/local` | 切换「Skill 规范提单」「快速直提」与「本地直改（自动防分叉）」 |
 | `/lite` | 切换后台单会话轻量模式省 Token（`/lite on\|off`） |
-| `/agent` | 配置默认执行 Agent 与允许的 `agent:<id>` 覆盖列表 |
+| `/agent` | 分别配置工作树默认执行 Agent（含 `agent:<id>` 允许列表）与 Handoff 写 Issue Agent |
 | `/autopilot` `/stop` | 开启或暂停当前仓库的自动处理循环 |
 | `/title` | 自定义当前终端标签名称（`/title 新名称`，留空恢复默认 `Autopilot`；启动时也支持 `--title`） |
 | `/lang` | 切换控制台界面与提示词语言（`/lang zh\|en\|es`，也支持环境变量 `ORCA_AUTOPILOT_LANG`） |
@@ -138,8 +138,8 @@ orca-autopilot update
 可在控制台执行 `/autopilot`，或在项目会话中对 Agent 说「构建 Issue 循环检查机制」，也可直接用命令行管理：
 
 ```sh
-# 为仓库安装自动循环（支持 --publication auto-merge|pr-only|never 等策略参数）
-python3 github-issue-autopilot/scripts/autopilot_admin.py install --repo-path /absolute/repository/root --agent codex
+# 为仓库安装自动循环（支持 --handoff-agent、--publication auto-merge|pr-only|never 等参数）
+python3 github-issue-autopilot/scripts/autopilot_admin.py install --repo-path /absolute/repository/root --agent codex --handoff-agent claude
 
 # 查看已安装仓库与只读健康检查
 python3 github-issue-autopilot/scripts/autopilot_admin.py list
@@ -349,7 +349,7 @@ Launch `orca-autopilot`, type your request in the bottom composer, and press `En
 | `/bug` `/feature` `/polish` | Switch kind or submit directly with description |
 | `/handoff` `/direct` `/local` | Switch structured Skill handoff, fast direct Issue, or local direct-on-branch dev |
 | `/lite` | Toggle single-session lite worker mode to save tokens (`/lite on\|off`) |
-| `/agent` | Configure default execution Agent and allowed `agent:<id>` overrides |
+| `/agent` | Configure Worktree default execution Agent (plus `agent:<id>` allowed list) and Handoff Issue-drafting Agent separately |
 | `/autopilot` `/stop` | Start or pause the repository's autopilot loop |
 | `/title` | Customize the terminal tab title (`/title New Name`, empty to restore `Autopilot`; also supports `--title` on launch) |
 | `/lang` | Switch console UI and prompt language (`/lang zh\|en\|es`, or set `ORCA_AUTOPILOT_LANG`) |
@@ -362,8 +362,8 @@ See [`orca-plugin/README.md`](orca-plugin/README.md) for full TUI interaction de
 Run `/autopilot` inside the console, ask your Agent to “build an Issue loop,” or manage loops via CLI:
 
 ```sh
-# Install a repository loop (supports --publication auto-merge|pr-only|never and other policy flags)
-python3 github-issue-autopilot/scripts/autopilot_admin.py install --repo-path /absolute/repository/root --agent codex
+# Install a repository loop (supports --handoff-agent, --publication auto-merge|pr-only|never, etc.)
+python3 github-issue-autopilot/scripts/autopilot_admin.py install --repo-path /absolute/repository/root --agent codex --handoff-agent claude
 
 # List installed repositories and run read-only diagnostics
 python3 github-issue-autopilot/scripts/autopilot_admin.py list

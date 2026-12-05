@@ -127,6 +127,7 @@ export type BoardSnapshot = {
   workerMode?: WorkerMode | null
   defaultAgent: string | null
   allowedAgents: string[]
+  handoffAgent?: string | null
   installedAgents: InstalledAgent[]
   preferredAgent: string
   syncedAt: string
@@ -176,18 +177,21 @@ export type EnableAutopilotInput = {
   repoPath: string
   agent?: string
   allowedAgents?: string[]
+  handoffAgent?: string | null
 }
 
 export type UpdateAgentConfigInput = {
   repoPath: string
   defaultAgent: string
   allowedAgents?: string[]
+  handoffAgent?: string | null
 }
 
 export type UpdateAgentConfigResult = {
   ok: true
   defaultAgent: string
   allowedAgents: string[]
+  handoffAgent?: string | null
   message: string
 }
 

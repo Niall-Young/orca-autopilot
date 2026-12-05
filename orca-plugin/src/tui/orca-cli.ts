@@ -1387,6 +1387,7 @@ export async function loadBoardSnapshot(
     workerMode: autopilot?.workerMode ?? null,
     defaultAgent: autopilot?.defaultAgent ?? null,
     allowedAgents: autopilot?.allowedAgents ?? [],
+    handoffAgent: autopilot?.handoffAgent ?? null,
     installedAgents,
     preferredAgent,
     syncedAt,
@@ -1403,6 +1404,7 @@ export async function submitIssueFromTui(params: {
   repository: string | null
   autopilotInstalled: boolean
   defaultAgent: string | null
+  handoffAgent?: string | null
   mode: SubmitMode
   kind: IssueKind
   title: string
@@ -1587,7 +1589,8 @@ export async function submitIssueFromTui(params: {
 
   const pluginRoot = resolvePluginRootFromTui()
   const skillPaths = findBundledHandoffSkill(pluginRoot)
-  const agent = await resolvePreferredAgent(params.defaultAgent, runner)
+  const preferredHandoff = params.handoffAgent?.trim() || params.defaultAgent
+  const agent = await resolvePreferredAgent(preferredHandoff, runner)
   const prompt = buildHandoffPrompt({
     repoPath: params.repoPath,
     repository: params.repository,
@@ -1740,6 +1743,7 @@ export async function saveAgentConfig(params: {
   repoPath: string
   defaultAgent: string
   allowedAgents: string[]
+  handoffAgent?: string | null
   workerMode?: WorkerMode | null
   runner?: CommandRunner
 }): Promise<string> {
@@ -1763,11 +1767,16 @@ export async function saveAgentConfig(params: {
       ...params.allowedAgents.map((a) => a.trim()).filter(Boolean)
     ])
   )
+  const normalizedHandoff =
+    params.handoffAgent !== undefined
+      ? params.handoffAgent?.trim() || null
+      : existing?.handoffAgent?.trim() || null
   const args = buildAutopilotInstallArgs({
     adminScript,
     repoPath: params.repoPath,
     defaultAgent: params.defaultAgent.trim(),
     allowedAgents: normalizedAllowed,
+    handoffAgent: params.handoffAgent,
     workerMode: params.workerMode,
     existing
   })
@@ -1783,10 +1792,18 @@ export async function saveAgentConfig(params: {
         })
     )
   }
+  const worktreeAgent = params.defaultAgent.trim()
+  const handoffNote = normalizedHandoff
+    ? pick({
+        es: ` · Handoff: ${normalizedHandoff}`,
+        en: ` · Handoff: ${normalizedHandoff}`,
+        zh: ` · Handoff：${normalizedHandoff}`
+      })
+    : ''
   return pick({
-    es: `Agente predeterminado actualizado a ${params.defaultAgent.trim()} (permitidos: ${normalizedAllowed.join(', ')})`,
-    en: `Updated default Agent to ${params.defaultAgent.trim()} (allowed: ${normalizedAllowed.join(', ')})`,
-    zh: `已更新执行 Agent 为 ${params.defaultAgent.trim()}（允许：${normalizedAllowed.join(', ')}）`
+    es: `Agente worktree actualizado a ${worktreeAgent} (permitidos: ${normalizedAllowed.join(', ')})${handoffNote}`,
+    en: `Updated worktree Agent to ${worktreeAgent} (allowed: ${normalizedAllowed.join(', ')})${handoffNote}`,
+    zh: `已更新工作树执行 Agent 为 ${worktreeAgent}（允许：${normalizedAllowed.join(', ')}）${handoffNote}`
   })
 }
 

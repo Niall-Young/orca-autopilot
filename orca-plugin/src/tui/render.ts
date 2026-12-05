@@ -43,8 +43,10 @@ export type ModalState =
   | { type: 'none' }
   | {
       type: 'settings'
+      section: 'worktree' | 'handoff'
       defaultAgent: string
       allowedAgents: string[]
+      handoffAgent: string | null
       cursor: number
       saving: boolean
     }
@@ -295,7 +297,12 @@ export function renderTui(state: TuiState, width: number, height: number): Scree
   // ── Top Header (rows 0..1) ────────────────────────────────────────────────
   const projectLabel = snap ? snap.projectName : 'Orca Autopilot'
   const repoLabel = snap?.repository ? ` ${snap.repository}` : ''
-  const agentName = snap?.defaultAgent || snap?.preferredAgent || 'Agent'
+  const worktreeAgent = snap?.defaultAgent || snap?.preferredAgent || 'Agent'
+  const handoffAgent = snap?.handoffAgent?.trim() || null
+  const agentName =
+    handoffAgent && handoffAgent !== worktreeAgent && width >= 80
+      ? `${worktreeAgent} / ✎ ${handoffAgent}`
+      : worktreeAgent
   const syncText = state.loading
     ? pick({ es: 'Sincronizando…', en: 'Syncing…', zh: '同步中…' })
     : snap
@@ -1052,10 +1059,10 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
   const modal = state.modal
   if (modal.type === 'none') return
 
-  const mw = Math.min(Math.max(48, Math.floor(width * 0.72)), width - 4)
+  const mw = Math.min(Math.max(52, Math.floor(width * 0.74)), Math.max(24, width - 4))
   const mh =
     modal.type === 'settings'
-      ? Math.min(15, height - 4)
+      ? Math.min(18, Math.max(12, height - 4))
       : Math.min(18, height - 4)
   const mx = Math.floor((width - mw) / 2)
   const my = Math.floor((height - mh) / 2)
@@ -1065,9 +1072,9 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
 
   const titleMap = {
     settings: pick({
-      es: 'Configurar Agente Ejecutor',
-      en: 'Configure Execution Agent',
-      zh: '配置执行 Agent'
+      es: 'Configurar Agentes (Worktree / Handoff)',
+      en: 'Configure Agents (Worktree / Handoff)',
+      zh: '配置 Agent（工作树执行 / Handoff 写 Issue）'
     }),
     reply:
       modal.type === 'reply'
@@ -1089,7 +1096,7 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
   buf.addHitBox(mx, my, mw, mh, 'noop')
 
   const ix = mx + 2
-  const iw = mw - 4
+  const iw = Math.max(10, mw - 4)
 
   if (modal.type === 'settings') {
     const installed = state.snapshot?.installedAgents ?? []
@@ -1097,38 +1104,148 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
       new Set([
         ...installed.map((a) => a.id),
         ...(modal.defaultAgent ? [modal.defaultAgent] : []),
-        ...modal.allowedAgents
+        ...modal.allowedAgents,
+        ...(modal.handoffAgent ? [modal.handoffAgent] : [])
       ])
     )
+
+    // Row my + 2: Role tabs
+    const worktreeTabLabel = pick({
+      es: '[1] Worktree',
+      en: '[1] Worktree',
+      zh: '[1] 工作树执行'
+    })
+    const handoffTabLabel = pick({
+      es: '[2] Handoff',
+      en: '[2] Handoff',
+      zh: '[2] Handoff 写 Issue'
+    })
+    let tx = ix
+    const wtW = buf.writeText(
+      tx,
+      my + 2,
+      worktreeTabLabel,
+      modal.section === 'worktree' ? PALETTE.accentBold : PALETTE.muted,
+      iw
+    )
+    if (wtW > 0) {
+      buf.addHitBox(tx, my + 2, wtW, 1, 'settings-tab', 'worktree')
+      tx += wtW
+    }
+    const tabGap = 2
+    if (tx + tabGap < ix + iw) {
+      tx += tabGap
+      const hoW = buf.writeText(
+        tx,
+        my + 2,
+        handoffTabLabel,
+        modal.section === 'handoff' ? PALETTE.accentBold : PALETTE.muted,
+        Math.max(0, ix + iw - tx)
+      )
+      if (hoW > 0) {
+        buf.addHitBox(tx, my + 2, hoW, 1, 'settings-tab', 'handoff')
+      }
+    }
+
+    // Row my + 3: Live summary of both roles
+    const handoffDisplay = modal.handoffAgent
+      ? modal.handoffAgent
+      : pick({
+          es: `Seguir (${modal.defaultAgent})`,
+          en: `Follow (${modal.defaultAgent})`,
+          zh: `跟随默认 (${modal.defaultAgent})`
+        })
     buf.writeText(
       ix,
-      my + 2,
+      my + 3,
       pick({
-        es: '↑↓ elegir · Enter predeterminado · Espacio permitir',
-        en: '↑↓ select · Enter set default · Space toggle allowed',
-        zh: '↑↓ 选择 · Enter 设为默认 · Space 切换允许'
+        es: `Worktree: ${modal.defaultAgent} · Handoff: ${handoffDisplay}`,
+        en: `Worktree: ${modal.defaultAgent} · Handoff: ${handoffDisplay}`,
+        zh: `执行: ${modal.defaultAgent} · Handoff: ${handoffDisplay}`
       }),
+      PALETTE.text,
+      iw
+    )
+
+    // Row my + 4: Keybind hint
+    buf.writeText(
+      ix,
+      my + 4,
+      modal.section === 'worktree'
+        ? pick({
+            es: 'Tab cambiar · ↑↓ elegir · Enter predet. · Espacio permitir · ^S guardar',
+            en: 'Tab switch · ↑↓ select · Enter default · Space allowed · ^S save',
+            zh: 'Tab 切换 · ↑↓ 选择 · Enter 设默认 · Space 切换允许 · ^S 保存'
+          })
+        : pick({
+            es: 'Tab cambiar · ↑↓ elegir · Enter/Espacio elegir Handoff · ^S guardar',
+            en: 'Tab switch · ↑↓ select · Enter/Space set Handoff · ^S save',
+            zh: 'Tab 切换 · ↑↓ 选择 · Enter/Space 设为 Handoff · ^S 保存'
+          }),
       PALETTE.dim,
       iw
     )
-    const listH = Math.max(2, mh - 7)
-    for (let i = 0; i < Math.min(ids.length, listH); i += 1) {
-      const id = ids[i]
-      const rowY = my + 4 + i
-      const isCur = i === modal.cursor
-      const isDef = id === modal.defaultAgent
-      const isAllowed = modal.allowedAgents.includes(id)
-      const st = isCur ? PALETTE.bright : PALETTE.text
-      const prefix = isCur ? '❯ ' : '  '
-      let cx = ix
-      cx += buf.writeText(cx, rowY, prefix, isCur ? PALETTE.accentBold : PALETTE.dim)
-      const defTag = isDef
-        ? pick({ es: '★ Predet.', en: '★ Default', zh: '★ 默认' })
-        : pick({ es: '  Opcional', en: '  Allowed', zh: '  可选' })
-      const line = `${defTag}  [${isAllowed ? 'x' : ' '}]  ${id}`
-      buf.writeText(cx, rowY, line, st, iw - (cx - ix))
-      buf.addHitBox(ix, rowY, iw, 1, 'settings-click-agent', i)
+
+    buf.drawHLine(ix, my + 5, iw, PALETTE.border)
+
+    const listH = Math.max(2, mh - 9)
+    if (modal.section === 'worktree') {
+      const total = ids.length
+      const scrollStart = Math.max(0, Math.min(modal.cursor - listH + 1, Math.max(0, total - listH)))
+      for (let row = 0; row < Math.min(total - scrollStart, listH); row += 1) {
+        const idx = scrollStart + row
+        const id = ids[idx]
+        const rowY = my + 6 + row
+        const isCur = idx === modal.cursor
+        const isDef = id === modal.defaultAgent
+        const isAllowed = modal.allowedAgents.includes(id)
+        const st = isCur ? PALETTE.bright : PALETTE.text
+        const prefix = isCur ? '❯ ' : '  '
+        let cx = ix
+        cx += buf.writeText(cx, rowY, prefix, isCur ? PALETTE.accentBold : PALETTE.dim, iw)
+        const defTag = isDef
+          ? pick({ es: '★ Predet.', en: '★ Default', zh: '★ 默认' })
+          : pick({ es: '  Opcional', en: '  Allowed', zh: '  可选' })
+        const defPart = `${defTag}  `
+        const defW = buf.writeText(cx, rowY, defPart, st, Math.max(0, ix + iw - cx))
+        const checkboxX = cx + defW
+        const checkPart = `[${isAllowed ? 'x' : ' '}]`
+        const checkW = buf.writeText(checkboxX, rowY, checkPart, st, Math.max(0, ix + iw - checkboxX))
+        const idX = checkboxX + checkW
+        buf.writeText(idX, rowY, `  ${id}`, st, Math.max(0, ix + iw - idX))
+        buf.addHitBox(ix, rowY, iw, 1, 'settings-click-agent', idx)
+        if (checkW > 0) {
+          buf.addHitBox(checkboxX, rowY, checkW, 1, 'settings-toggle-allowed', idx)
+        }
+      }
+    } else {
+      const total = ids.length + 1
+      const scrollStart = Math.max(0, Math.min(modal.cursor - listH + 1, Math.max(0, total - listH)))
+      for (let row = 0; row < Math.min(total - scrollStart, listH); row += 1) {
+        const idx = scrollStart + row
+        const rowY = my + 6 + row
+        const isCur = idx === modal.cursor
+        const isFollow = idx === 0
+        const id = isFollow ? null : ids[idx - 1]
+        const isSelected = isFollow ? modal.handoffAgent === null : modal.handoffAgent === id
+        const st = isCur ? PALETTE.bright : PALETTE.text
+        const prefix = isCur ? '❯ ' : '  '
+        let cx = ix
+        cx += buf.writeText(cx, rowY, prefix, isCur ? PALETTE.accentBold : PALETTE.dim, iw)
+        const bullet = isSelected ? '● ' : '○ '
+        cx += buf.writeText(cx, rowY, bullet, isSelected ? PALETTE.green : PALETTE.dim, Math.max(0, ix + iw - cx))
+        const label = isFollow
+          ? pick({
+              es: `Seguir Worktree (${modal.defaultAgent})`,
+              en: `Follow Worktree default (${modal.defaultAgent})`,
+              zh: `跟随工作树默认 (${modal.defaultAgent})`
+            })
+          : String(id)
+        buf.writeText(cx, rowY, label, st, Math.max(0, ix + iw - cx))
+        buf.addHitBox(ix, rowY, iw, 1, 'settings-click-handoff', idx)
+      }
     }
+
     const footerY = my + mh - 2
     let fx = ix
     fx +=

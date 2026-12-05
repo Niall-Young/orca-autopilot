@@ -131,11 +131,11 @@ const SLASH_COMMAND_SPECS: readonly SlashCommandSpec[] = [
     id: 'agent',
     name: '/agent',
     aliases: ['settings', 'model', 'agente', 'config'],
-    label: { es: 'Configurar Agente', en: 'Configure Agent', zh: '配置 Agent' },
+    label: { es: 'Configurar Agentes', en: 'Configure Agents', zh: '配置 Agent' },
     description: {
-      es: 'Elegir el agente ejecutor predeterminado y agentes permitidos',
-      en: 'Select default execution agent and allowed agents',
-      zh: '选择工作树默认执行 Agent 与允许列表'
+      es: 'Configurar agente Handoff (Issue) y agente ejecutor (worktree)',
+      en: 'Configure Handoff (Issue) agent and Worktree execution agent',
+      zh: '分别配置 Handoff 写 Issue 与工作树执行的 Agent'
     }
   },
   {

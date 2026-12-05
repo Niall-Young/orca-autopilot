@@ -407,12 +407,20 @@ export class IssueBoardTui {
     const def = snap?.defaultAgent || snap?.preferredAgent || 'codex'
     const allowed =
       snap && snap.allowedAgents.length > 0 ? Array.from(new Set([def, ...snap.allowedAgents])) : [def]
+    const handoff = snap?.handoffAgent?.trim() || null
     this.state.modal = {
       type: 'settings',
+      section: 'worktree',
       defaultAgent: def,
       allowedAgents: allowed,
+      handoffAgent: handoff,
       cursor: 0,
       saving: false
+    }
+    const ids = this.getSettingsAgentIds()
+    const defIdx = ids.indexOf(def)
+    if (defIdx >= 0) {
+      this.state.modal.cursor = defIdx
     }
     this.render()
   }
@@ -425,9 +433,25 @@ export class IssueBoardTui {
       new Set([
         ...installed.map((a) => a.id),
         ...(modal.defaultAgent ? [modal.defaultAgent] : []),
-        ...modal.allowedAgents
+        ...modal.allowedAgents,
+        ...(modal.handoffAgent ? [modal.handoffAgent] : [])
       ])
     )
+  }
+
+  private switchSettingsSection(section: 'worktree' | 'handoff') {
+    const modal = this.state.modal
+    if (modal.type !== 'settings') return
+    const ids = this.getSettingsAgentIds()
+    modal.section = section
+    if (section === 'worktree') {
+      const idx = ids.indexOf(modal.defaultAgent)
+      modal.cursor = idx >= 0 ? idx : 0
+    } else {
+      const idx = modal.handoffAgent ? ids.indexOf(modal.handoffAgent) : -1
+      modal.cursor = idx >= 0 ? idx + 1 : 0
+    }
+    this.render()
   }
 
   private executeSlashCommand(id: SlashCommandId, arg: string) {
@@ -723,20 +747,52 @@ export class IssueBoardTui {
       case 'reply-submit':
         void this.handleReplySubmit()
         return
+      case 'settings-tab': {
+        if (this.state.modal.type !== 'settings') return
+        this.switchSettingsSection(payload === 'handoff' ? 'handoff' : 'worktree')
+        return
+      }
       case 'settings-click-agent': {
         if (this.state.modal.type !== 'settings') return
         const idx = Number(payload)
         const ids = this.getSettingsAgentIds()
         const id = ids[idx]
         if (!id) return
-        if (this.state.modal.cursor === idx && this.state.modal.defaultAgent === id) {
-          return
-        }
+        this.state.modal.section = 'worktree'
         this.state.modal.cursor = idx
         this.state.modal.defaultAgent = id
         if (!this.state.modal.allowedAgents.includes(id)) {
           this.state.modal.allowedAgents.push(id)
         }
+        this.render()
+        return
+      }
+      case 'settings-toggle-allowed': {
+        if (this.state.modal.type !== 'settings') return
+        const idx = Number(payload)
+        const ids = this.getSettingsAgentIds()
+        const id = ids[idx]
+        if (!id) return
+        this.state.modal.section = 'worktree'
+        this.state.modal.cursor = idx
+        if (id !== this.state.modal.defaultAgent) {
+          if (this.state.modal.allowedAgents.includes(id)) {
+            this.state.modal.allowedAgents = this.state.modal.allowedAgents.filter((a) => a !== id)
+          } else {
+            this.state.modal.allowedAgents.push(id)
+          }
+        }
+        this.render()
+        return
+      }
+      case 'settings-click-handoff': {
+        if (this.state.modal.type !== 'settings') return
+        const idx = Number(payload)
+        const ids = this.getSettingsAgentIds()
+        if (!Number.isInteger(idx) || idx < 0 || idx > ids.length) return
+        this.state.modal.section = 'handoff'
+        this.state.modal.cursor = idx
+        this.state.modal.handoffAgent = idx === 0 ? null : ids[idx - 1] ?? null
         this.render()
         return
       }
@@ -972,32 +1028,51 @@ export class IssueBoardTui {
 
     if (modal.type === 'settings') {
       const ids = this.getSettingsAgentIds()
+      const maxIndex = modal.section === 'worktree' ? Math.max(0, ids.length - 1) : ids.length
       if (ev.type === 'key') {
-        if (ev.key === 'up') {
+        if (ev.key === 'tab' || ev.key === 'left' || ev.key === 'right') {
+          this.switchSettingsSection(modal.section === 'worktree' ? 'handoff' : 'worktree')
+        } else if (ev.key === 'up') {
           modal.cursor = Math.max(0, modal.cursor - 1)
           this.render()
         } else if (ev.key === 'down') {
-          modal.cursor = Math.min(Math.max(0, ids.length - 1), modal.cursor + 1)
+          modal.cursor = Math.min(maxIndex, modal.cursor + 1)
           this.render()
         } else if (ev.key === 'enter') {
-          const id = ids[modal.cursor]
-          if (id) {
-            modal.defaultAgent = id
-            if (!modal.allowedAgents.includes(id)) modal.allowedAgents.push(id)
+          if (modal.section === 'worktree') {
+            const id = ids[modal.cursor]
+            if (id) {
+              modal.defaultAgent = id
+              if (!modal.allowedAgents.includes(id)) modal.allowedAgents.push(id)
+              this.render()
+            }
+          } else {
+            modal.handoffAgent = modal.cursor === 0 ? null : ids[modal.cursor - 1] ?? null
             this.render()
           }
         } else if (ev.ctrl && ev.key === 's') {
           void this.handleSettingsSave()
         }
-      } else if (ev.type === 'text' && ev.text === ' ') {
-        const id = ids[modal.cursor]
-        if (id && id !== modal.defaultAgent) {
-          if (modal.allowedAgents.includes(id)) {
-            modal.allowedAgents = modal.allowedAgents.filter((a) => a !== id)
+      } else if (ev.type === 'text') {
+        if (ev.text === '1') {
+          this.switchSettingsSection('worktree')
+        } else if (ev.text === '2') {
+          this.switchSettingsSection('handoff')
+        } else if (ev.text === ' ') {
+          if (modal.section === 'worktree') {
+            const id = ids[modal.cursor]
+            if (id && id !== modal.defaultAgent) {
+              if (modal.allowedAgents.includes(id)) {
+                modal.allowedAgents = modal.allowedAgents.filter((a) => a !== id)
+              } else {
+                modal.allowedAgents.push(id)
+              }
+              this.render()
+            }
           } else {
-            modal.allowedAgents.push(id)
+            modal.handoffAgent = modal.cursor === 0 ? null : ids[modal.cursor - 1] ?? null
+            this.render()
           }
-          this.render()
         }
       }
       return
@@ -1127,6 +1202,7 @@ export class IssueBoardTui {
         repository: snap?.repository ?? null,
         autopilotInstalled: Boolean(snap?.autopilotInstalled),
         defaultAgent: snap?.defaultAgent ?? null,
+        handoffAgent: snap?.handoffAgent ?? null,
         mode: c.mode,
         kind: c.kind,
         title,
@@ -1251,6 +1327,7 @@ export class IssueBoardTui {
         repoPath,
         defaultAgent: agent,
         allowedAgents,
+        handoffAgent: snap?.handoffAgent ?? undefined,
         workerMode: nextMode
       })
       if (nextMode === 'lite' && this.state.composer.mode === 'handoff') {
@@ -1277,7 +1354,8 @@ export class IssueBoardTui {
       await saveAgentConfig({
         repoPath,
         defaultAgent: agent,
-        allowedAgents
+        allowedAgents,
+        handoffAgent: snap?.handoffAgent ?? undefined
       })
       void this.refresh(true)
     } catch (err) {
@@ -1323,8 +1401,14 @@ export class IssueBoardTui {
       await saveAgentConfig({
         repoPath,
         defaultAgent: modal.defaultAgent,
-        allowedAgents: modal.allowedAgents
+        allowedAgents: modal.allowedAgents,
+        handoffAgent: modal.handoffAgent
       })
+      if (this.state.snapshot) {
+        this.state.snapshot.defaultAgent = modal.defaultAgent
+        this.state.snapshot.allowedAgents = Array.from(new Set([modal.defaultAgent, ...modal.allowedAgents]))
+        this.state.snapshot.handoffAgent = modal.handoffAgent
+      }
       this.state.modal = { type: 'none' }
       this.render()
       void this.refresh(true)
