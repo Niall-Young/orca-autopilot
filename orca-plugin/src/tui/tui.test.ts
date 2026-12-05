@@ -41,6 +41,7 @@ import {
   parseAgentLaunchResult,
   parseLocalFilePaths,
   sanitizeTerminalTitle,
+  saveAgentConfig,
   setOrcaTerminalTitle,
   stopAutopilot,
   submitIssueFromTui,
@@ -2674,5 +2675,184 @@ test('loadBoardSnapshot and collectOrcaAgentState exclude manual sessions from n
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('separate Handoff and Worktree agent config works across submitIssueFromTui, saveAgentConfig, and /agent modal', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'orca-tui-handoff-agent-'))
+  try {
+    // 1. submitIssueFromTui uses handoffAgent for handoff mode, falls back to defaultAgent when unset,
+    //    and keeps defaultAgent for local mode
+    const launchedAgents: string[] = []
+    const runner = async (cmd: string, args: string[]) => {
+      if (cmd === 'orca' && args[0] === 'agent' && args[1] === 'launch') {
+        const idx = args.indexOf('--agent')
+        if (idx >= 0 && args[idx + 1]) launchedAgents.push(args[idx + 1])
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ result: { outcome: { handle: `term_${launchedAgents.length}` } } }),
+          stderr: ''
+        }
+      }
+      if (cmd === 'git' && args.includes('--show-current')) {
+        return { exitCode: 0, stdout: 'main\n', stderr: '' }
+      }
+      if (cmd === 'git' && args.includes('--git-common-dir')) {
+        return { exitCode: 0, stdout: join(tmpDir, '.git') + '\n', stderr: '' }
+      }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+
+    const pending = new Map()
+    const resSplit = await submitIssueFromTui({
+      repoPath: tmpDir,
+      repository: 'owner/demo',
+      autopilotInstalled: true,
+      defaultAgent: 'codex',
+      handoffAgent: 'claude',
+      mode: 'handoff',
+      kind: 'feature',
+      title: '测试独立 Handoff Agent',
+      pendingHandoffs: pending,
+      runner
+    })
+    assert.equal(resSplit.agent, 'claude')
+    assert.equal(launchedAgents[0], 'claude')
+
+    const resFallback = await submitIssueFromTui({
+      repoPath: tmpDir,
+      repository: 'owner/demo',
+      autopilotInstalled: true,
+      defaultAgent: 'codex',
+      handoffAgent: null,
+      mode: 'handoff',
+      kind: 'feature',
+      title: '测试回退默认 Agent',
+      pendingHandoffs: pending,
+      runner
+    })
+    assert.equal(resFallback.agent, 'codex')
+    assert.equal(launchedAgents[1], 'codex')
+
+    const resLocal = await submitIssueFromTui({
+      repoPath: tmpDir,
+      repository: 'owner/demo',
+      autopilotInstalled: true,
+      defaultAgent: 'codex',
+      handoffAgent: 'claude',
+      mode: 'local',
+      kind: 'feature',
+      title: '本地直改仍用工作树默认 Agent',
+      pendingHandoffs: pending,
+      runner
+    })
+    assert.equal(resLocal.agent, 'codex')
+    assert.equal(launchedAgents[2], 'codex')
+
+    // 2. saveAgentConfig passes --handoff-agent when specified and omits it when null
+    const savedCalls: string[][] = []
+    const saveRunner = async (_cmd: string, args: string[]) => {
+      savedCalls.push(args)
+      return { exitCode: 0, stdout: '{}', stderr: '' }
+    }
+    const msg = await saveAgentConfig({
+      repoPath: tmpDir,
+      defaultAgent: 'codex',
+      allowedAgents: ['codex'],
+      handoffAgent: 'claude',
+      runner: saveRunner
+    })
+    assert.ok(msg.includes('codex'))
+    assert.ok(msg.includes('claude'))
+    assert.ok(savedCalls[0]?.includes('--handoff-agent'))
+    assert.equal(savedCalls[0]?.[savedCalls[0].indexOf('--handoff-agent') + 1], 'claude')
+
+    await saveAgentConfig({
+      repoPath: tmpDir,
+      defaultAgent: 'codex',
+      allowedAgents: ['codex'],
+      handoffAgent: null,
+      runner: saveRunner
+    })
+    assert.equal(savedCalls[1]?.includes('--handoff-agent'), false)
+
+    // 3. TUI /agent modal supports keyboard & mouse separation of Worktree and Handoff agents across locales
+    const tui = new IssueBoardTui(tmpDir, { writeOutput: () => {} })
+    const internal = tui as unknown as {
+      state: TuiState
+      dispatchAction: (action: string, payload?: unknown) => void
+      handleEvent: (
+        ev:
+          | { type: 'text'; text: string }
+          | { type: 'key'; key: string; raw: string }
+      ) => void
+    }
+    internal.state.snapshot = {
+      ...makeSampleSnapshot(),
+      defaultAgent: 'codex',
+      allowedAgents: ['codex'],
+      handoffAgent: 'claude',
+      installedAgents: [
+        { id: 'codex', name: 'Codex', isDefault: true },
+        { id: 'claude', name: 'Claude', isDefault: false },
+        { id: 'antigravity', name: 'Antigravity', isDefault: false }
+      ]
+    }
+
+    // Wide header displays both worktree and handoff agent when they differ
+    const strip = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, '')
+    const headerBuf = renderTui(internal.state, 120, 30)
+    const headerLine = strip(headerBuf.renderLines()[0] || '')
+    assert.ok(headerLine.includes('codex / ✎ claude'), `unexpected header: ${headerLine}`)
+
+    // Open settings modal via action
+    internal.dispatchAction('open-settings')
+    assert.equal(internal.state.modal.type, 'settings')
+    if (internal.state.modal.type !== 'settings') throw new Error('expected settings modal')
+    assert.equal(internal.state.modal.section, 'worktree')
+    assert.equal(internal.state.modal.defaultAgent, 'codex')
+    assert.equal(internal.state.modal.handoffAgent, 'claude')
+
+    // Switch to handoff section with Tab and pick antigravity via keyboard without altering allowedAgents
+    internal.handleEvent({ type: 'key', key: 'tab', raw: '\t' })
+    assert.equal(internal.state.modal.section, 'handoff')
+    assert.equal(internal.state.modal.cursor, 2) // 0=follow, 1=codex, 2=claude
+    internal.handleEvent({ type: 'key', key: 'down', raw: '\x1b[B' })
+    internal.handleEvent({ type: 'key', key: 'enter', raw: '\r' })
+    assert.equal(internal.state.modal.handoffAgent, 'antigravity')
+    assert.equal(internal.state.modal.defaultAgent, 'codex')
+    assert.deepEqual(internal.state.modal.allowedAgents, ['codex'])
+
+    // Mouse click on index 0 resets handoffAgent to null (follow worktree default)
+    internal.dispatchAction('settings-click-handoff', 0)
+    assert.equal(internal.state.modal.handoffAgent, null)
+
+    // Mouse click on tab switches back to worktree; toggle-allowed toggles claude without changing defaultAgent
+    internal.dispatchAction('settings-tab', 'worktree')
+    assert.equal(internal.state.modal.section, 'worktree')
+    internal.dispatchAction('settings-toggle-allowed', 1)
+    assert.deepEqual(internal.state.modal.allowedAgents, ['codex', 'claude'])
+    assert.equal(internal.state.modal.defaultAgent, 'codex')
+
+    // Render modal in both wide (120x30) and narrow (60x20) viewports and check hitboxes exist
+    for (const [w, h] of [
+      [120, 30],
+      [60, 20]
+    ] as const) {
+      const buf = renderTui(internal.state, w, h)
+      const hitActions = new Set<string>()
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const hit = buf.hitTest(x, y)
+          if (hit) hitActions.add(hit.action)
+        }
+      }
+      assert.ok(hitActions.has('settings-tab'), `missing settings-tab hitbox at ${w}x${h}`)
+      assert.ok(hitActions.has('settings-click-agent'), `missing settings-click-agent hitbox at ${w}x${h}`)
+      assert.ok(hitActions.has('settings-toggle-allowed'), `missing settings-toggle-allowed hitbox at ${w}x${h}`)
+      assert.ok(hitActions.has('settings-save'), `missing settings-save hitbox at ${w}x${h}`)
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
   }
 })

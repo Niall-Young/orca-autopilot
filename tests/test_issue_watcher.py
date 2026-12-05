@@ -2214,6 +2214,49 @@ class IssueWatcherTests(unittest.TestCase):
         loaded_auto_merge = WATCHER.load_config(cfg_path)
         self.assertTrue(loaded_auto_merge["policy"]["auto_push_local_branch"])
 
+    def test_load_config_accepts_optional_handoff_agent_and_keeps_worktree_agent_selection(self) -> None:
+        # 1. Legacy config without handoff_agent loads cleanly with None
+        legacy_path = self.root / "legacy.json"
+        legacy_cfg = {
+            "schema_version": 3,
+            "state_db": str(self.db),
+            "policy": {"scope_approval": "eligible-issue", "publication": "never"},
+            "repositories": [{"repository": "owner/repo", "repo_path": str(self.repo), "author": "@me"}],
+            "orca": {"cli": sys.executable, "default_agent": "codex", "allowed_agents": ["codex"]},
+            "scheduler": {"backend": "orca-automation", "automation_id": "auto-1"},
+        }
+        legacy_path.write_text(json.dumps(legacy_cfg), encoding="utf-8")
+        loaded_legacy = WATCHER.load_config(legacy_path)
+        self.assertIsNone(loaded_legacy["orca"]["handoff_agent"])
+
+        # 2. Separate handoff_agent outside allowed_agents loads cleanly and does not affect worktree selection
+        split_path = self.root / "split.json"
+        split_cfg = json.loads(json.dumps(legacy_cfg))
+        split_cfg["orca"]["handoff_agent"] = "claude"
+        split_path.write_text(json.dumps(split_cfg), encoding="utf-8")
+        loaded_split = WATCHER.load_config(split_path)
+        self.assertEqual("claude", loaded_split["orca"]["handoff_agent"])
+        self.assertEqual(
+            "codex",
+            WATCHER.select_agent({"labels": [{"name": "agent-ready"}]}, loaded_split),
+        )
+
+        # 3. Empty string normalizes to None
+        empty_path = self.root / "empty.json"
+        empty_cfg = json.loads(json.dumps(legacy_cfg))
+        empty_cfg["orca"]["handoff_agent"] = "   "
+        empty_path.write_text(json.dumps(empty_cfg), encoding="utf-8")
+        loaded_empty = WATCHER.load_config(empty_path)
+        self.assertIsNone(loaded_empty["orca"]["handoff_agent"])
+
+        # 4. Non-string handoff_agent is rejected
+        bad_path = self.root / "bad.json"
+        bad_cfg = json.loads(json.dumps(legacy_cfg))
+        bad_cfg["orca"]["handoff_agent"] = 123
+        bad_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+        with self.assertRaisesRegex(WATCHER.WatcherError, "orca.handoff_agent"):
+            WATCHER.load_config(bad_path)
+
 
 if __name__ == "__main__":
     unittest.main()

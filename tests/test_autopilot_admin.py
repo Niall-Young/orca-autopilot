@@ -573,6 +573,45 @@ class AutopilotAdminTests(unittest.TestCase):
             self.repo, "prune", ["--older-than-hours", "12.0", "--dry-run"]
         )
 
+    def test_build_config_and_cli_support_handoff_agent_without_scheduler_drift(self) -> None:
+        paths = {"database": self.root / "state.sqlite3", "key": "abc123",
+                 "runtime_admin": self.root / "runtime" / "autopilot_admin.py"}
+        value = ADMIN.build_config(
+            self.repo, {"id": "R_one", "nameWithOwner": "owner/repo"}, "owner", "/bin/orca",
+            "agent-ready", paths, "codex", ["codex"],
+            handoff_agent="claude",
+        )
+        self.assertEqual("codex", value["orca"]["default_agent"])
+        self.assertEqual(["codex"], value["orca"]["allowed_agents"])
+        self.assertEqual("claude", value["orca"]["handoff_agent"])
+        self.assertEqual("codex", value["scheduler"]["provider"])
+
+        cleared = ADMIN.build_config(
+            self.repo, {"id": "R_one", "nameWithOwner": "owner/repo"}, "owner", "/bin/orca",
+            "agent-ready", paths, "codex", ["codex"],
+            handoff_agent="  ",
+        )
+        self.assertIsNone(cleared["orca"]["handoff_agent"])
+
+        parsed = ADMIN.parser().parse_args([
+            "install", "--repo-path", str(self.repo), "--agent", "codex", "--handoff-agent", "claude",
+        ])
+        self.assertEqual("claude", parsed.handoff_agent)
+        parsed_clear = ADMIN.parser().parse_args([
+            "install", "--repo-path", str(self.repo), "--agent", "codex", "--handoff-agent", "",
+        ])
+        self.assertEqual("", parsed_clear.handoff_agent)
+
+        config_path = self.root / "autopilot.json"
+        value["scheduler"]["automation_id"] = "auto-1"
+        config_path.write_text(json.dumps(value), encoding="utf-8")
+        expected = ADMIN.expected_automation(value, config_path, enabled=True)
+        self.assertEqual("codex", expected["provider"])
+        with mock.patch.object(ADMIN, "orca_json", return_value={"result": {"automation": expected}}):
+            health = ADMIN.scheduler_health(config_path)
+        self.assertTrue(health["ok"], health)
+        self.assertTrue(health["configuration_matches"])
+
 
 if __name__ == "__main__":
     unittest.main()

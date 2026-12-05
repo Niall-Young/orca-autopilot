@@ -135,6 +135,12 @@ def load_config(path: Path) -> dict[str, Any]:
         raise WatcherError("orca.allowed_agents must be a non-empty string array")
     if default_agent not in allowed_agents:
         raise WatcherError("orca.default_agent must be included in orca.allowed_agents")
+    handoff_agent = orca.get("handoff_agent")
+    if handoff_agent is not None:
+        if not isinstance(handoff_agent, str):
+            raise WatcherError("orca.handoff_agent must be a string or null")
+        handoff_agent = handoff_agent.strip() or None
+    orca["handoff_agent"] = handoff_agent
     orca["setup"] = orca.get("setup", "run")
     if orca["setup"] not in {"run", "skip", "inherit"}:
         raise WatcherError("orca.setup must be run, skip, or inherit")

@@ -6,12 +6,13 @@ For normal Orca setup, run the idempotent administrator from the installed Skill
 python3 scripts/autopilot_admin.py install \
   --repo-path /absolute/repository/root \
   --agent codex \
-  --allow-agent claude
+  --allow-agent claude \
+  --handoff-agent claude
 ```
 
 It creates the missing `agent-ready` GitHub label, a repository-specific state directory under `~/.local/state/github-issue-autopilot/`, a native Orca Automation, and an untracked marker in the Git common directory. The GUI Automation checks every three minutes and invokes an Agent only when the visible `Issue Autopilot Coordinator` terminal needs recovery. That terminal owns polling and supervised worker dispatch; no hidden Agent CLI fallback is permitted.
 
-`--agent` is the repository default. Each `--allow-agent ID` adds an agent that an Issue may select with one `agent:ID` label. No agent label uses the default; exactly one label overrides it; conflicting, disallowed, or unavailable choices stop visibly at `needs-human`.
+`--agent` is the repository default for background worktree execution (`orca.default_agent`). Each `--allow-agent ID` adds an agent that an Issue may select with one `agent:ID` label (`orca.allowed_agents`). No agent label uses the default; exactly one label overrides it; conflicting, disallowed, or unavailable choices stop visibly at `needs-human`. Optional `--handoff-agent ID` sets `orca.handoff_agent` for TUI `handoff` Issue drafting independently of worktree execution and `allowed_agents` (omitting it or passing `--handoff-agent ""` sets it to `null`, which falls back to `orca.default_agent`); `scheduler.provider` always follows `orca.default_agent`.
 
 Version 3 has this shape:
 
@@ -49,6 +50,7 @@ Version 3 has this shape:
     "cli": "/Users/me/.local/bin/orca",
     "default_agent": "codex",
     "allowed_agents": ["codex", "claude"],
+    "handoff_agent": "claude",
     "setup": "run"
   },
   "scheduler": {
