@@ -16,6 +16,7 @@ import {
   createAgentReadyIssue,
   defaultRunner,
   extractTerminalQuestion,
+  extractTerminalQuestionDetails,
   fetchGithubIssuesWithStatus,
   fetchGithubPullRequests,
   findAutopilotConfigForRepo,
@@ -43,6 +44,7 @@ import {
   type LocalDevLockInfo
 } from '../board-data'
 import type {
+  AgentQuestionChoiceMenu,
   BoardSnapshot,
   BranchSyncStatus,
   CreateIssueResult,
@@ -280,15 +282,40 @@ async function buildExplicitWaitQuestion(params: {
   const { resolved, titleOverride, runner } = params
   const handle = resolved.handle
   let question = resolved.lastAssistantMessage
-  if (!question && resolved.preview) {
-    question = extractTerminalQuestion(resolved.preview)
-  }
-  if (!question && handle) {
-    const terminalText = await readTerminalText(handle, runner)
-    if (terminalText) {
-      question = extractTerminalQuestion(terminalText)
+  let choiceMenu: AgentQuestionChoiceMenu | undefined
+  let previewParsed: { question: string; choiceMenu?: AgentQuestionChoiceMenu } | null = null
+
+  if (resolved.preview) {
+    previewParsed = extractTerminalQuestionDetails(resolved.preview)
+    if (previewParsed.choiceMenu) {
+      choiceMenu = previewParsed.choiceMenu
     }
   }
+
+  // Read the live terminal screen when we don't have a question yet, or when a
+  // choice menu hasn't been detected yet / had its prompt truncated in the short preview.
+  if (handle && (!question || !choiceMenu || !choiceMenu.prompt)) {
+    const terminalText = await readTerminalText(handle, runner)
+    if (terminalText) {
+      const screenParsed = extractTerminalQuestionDetails(terminalText)
+      if (screenParsed.choiceMenu) {
+        choiceMenu = screenParsed.choiceMenu
+        question = screenParsed.question
+      } else if (!question) {
+        question = screenParsed.question
+      }
+    }
+  }
+
+  if (!question && previewParsed) {
+    question = previewParsed.question
+    if (!choiceMenu && previewParsed.choiceMenu) {
+      choiceMenu = previewParsed.choiceMenu
+    }
+  } else if (choiceMenu && previewParsed?.choiceMenu && previewParsed.choiceMenu.prompt && !question) {
+    question = previewParsed.question
+  }
+
   if (!question) {
     question = pick({
       es: 'El agente espera tu confirmación. Podés responderle directamente o pulsar «Aprobar y seguir».',
@@ -308,6 +335,7 @@ async function buildExplicitWaitQuestion(params: {
         zh: `${resolved.workspace} 中的助手需要你确认`
       }),
     question,
+    ...(choiceMenu ? { choiceMenu } : {}),
     terminalId: handle,
     workspaceId: resolved.worktreeId,
     agentName: resolved.agent,
@@ -911,17 +939,19 @@ export async function loadBoardSnapshot(
             if (existingQuestion) {
               existingQuestion.title = entry.title
             } else {
+              const extracted = output ? extractTerminalQuestionDetails(output) : null
               const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
                 id: `agent-${effectiveHandle}`,
                 kind: 'agent-question',
                 title: entry.title,
-                question: output
-                  ? extractTerminalQuestion(output)
+                question: extracted
+                  ? extracted.question
                   : pick({
                       es: 'La sesión local está en pausa con el bloqueo aún activo; revisá la terminal y respondé o continuá.',
                       en: 'Local session paused before releasing lock; inspect terminal output and reply or continue.',
                       zh: '本地直改会话已暂停但尚未完成收尾（本地锁未释放），请查看终端输出并回复或继续。'
                     }),
+                ...(extracted?.choiceMenu ? { choiceMenu: extracted.choiceMenu } : {}),
                 terminalId: effectiveHandle,
                 workspaceId: resolved?.worktreeId || '',
                 agentName: entry.agent,
@@ -1125,11 +1155,13 @@ export async function loadBoardSnapshot(
         if (existingQuestion) {
           existingQuestion.title = entry.title
         } else {
+          const extracted = extractTerminalQuestionDetails(output)
           const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
             id: `agent-${effectiveHandle}`,
             kind: 'agent-question',
             title: entry.title,
-            question: extractTerminalQuestion(output),
+            question: extracted.question,
+            ...(extracted.choiceMenu ? { choiceMenu: extracted.choiceMenu } : {}),
             terminalId: effectiveHandle,
             workspaceId: resolved?.worktreeId || '',
             agentName: entry.agent,
@@ -1307,11 +1339,13 @@ export async function loadBoardSnapshot(
 
       const discoveredDoneStable = evaluateManagedStability(agent).stable
       if (discoveredDoneStable && !questionsByHandle.has(effectiveHandle)) {
+        const extracted = extractTerminalQuestionDetails(output)
         const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
           id: `agent-${effectiveHandle}`,
           kind: 'agent-question',
           title: displayTitle,
-          question: extractTerminalQuestion(output),
+          question: extracted.question,
+          ...(extracted.choiceMenu ? { choiceMenu: extracted.choiceMenu } : {}),
           terminalId: effectiveHandle,
           workspaceId: agent.worktreeId,
           agentName: agent.agent,
@@ -1437,11 +1471,13 @@ export async function loadBoardSnapshot(
       }
       if (hasAutopilotReceipt(output)) continue
 
+      const extracted = extractTerminalQuestionDetails(output)
       const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
         id: `agent-${agent.handle}`,
         kind: 'agent-question',
         title: `#${matchedRow.issue_number} ${matchedRow.title}`,
-        question: extractTerminalQuestion(output),
+        question: extracted.question,
+        ...(extracted.choiceMenu ? { choiceMenu: extracted.choiceMenu } : {}),
         terminalId: agent.handle,
         workspaceId: agent.worktreeId,
         agentName: agent.agent,
@@ -1835,6 +1871,91 @@ export async function submitIssueFromTui(params: {
     savedAttachments,
     terminalId,
     agent
+  }
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
+}
+
+async function sendRawTerminalBytes(
+  terminalId: string,
+  payload: string,
+  runner: CommandRunner
+): Promise<void> {
+  const res = await runner(
+    'orca',
+    ['terminal', 'send', '--terminal', terminalId, '--text', payload, '--json'],
+    { timeoutMs: 10_000 }
+  )
+  if (res.exitCode !== 0) {
+    throw new Error(
+      res.stderr.trim() ||
+        res.stdout.trim() ||
+        pick({ es: 'Error al enviar la respuesta', en: 'Failed to send reply', zh: '发送回复失败' })
+    )
+  }
+}
+
+export async function selectAgentTerminalChoice(
+  params: {
+    terminalId: string
+    activeIndex: number
+    targetIndex: number
+    isCustomInput?: boolean
+    customText?: string
+    attachments?: SavedAttachment[]
+    stepDelayMs?: number
+  },
+  runner: CommandRunner = defaultRunner
+): Promise<void> {
+  const {
+    terminalId,
+    activeIndex,
+    targetIndex,
+    isCustomInput = false,
+    customText = '',
+    attachments = [],
+    stepDelayMs = 35
+  } = params
+
+  let customPayload = ''
+  if (isCustomInput) {
+    const baseText = customText.replace(/\r?\n/g, ' ').trim()
+    if (!baseText && attachments.length === 0) {
+      throw new Error(
+        pick({
+          es: 'La respuesta o los adjuntos no pueden estar vacíos',
+          en: 'Reply message or attachments cannot be empty',
+          zh: '回复内容或附件不能为空'
+        })
+      )
+    }
+    const attachmentPart =
+      attachments.length > 0
+        ? `${pick({ es: 'Adjuntos:', en: 'Attachments:', zh: '附件路径：' })} ${attachments.map((a) => a.path).join(', ')}`
+        : ''
+    customPayload = [baseText, attachmentPart].filter(Boolean).join(' ').trim()
+  }
+
+  const delta = targetIndex - activeIndex
+  const arrowSeq = delta > 0 ? '\x1b[B' : '\x1b[A'
+  const steps = Math.abs(delta)
+
+  for (let i = 0; i < steps; i += 1) {
+    await sendRawTerminalBytes(terminalId, arrowSeq, runner)
+    if (stepDelayMs > 0) await sleepMs(stepDelayMs)
+  }
+
+  // Confirm the highlighted choice in raw PTY mode (without --enter)
+  await sendRawTerminalBytes(terminalId, '\r', runner)
+
+  if (isCustomInput) {
+    if (stepDelayMs > 0) await sleepMs(Math.max(stepDelayMs, 60))
+    await sendRawTerminalBytes(terminalId, customPayload, runner)
+    if (stepDelayMs > 0) await sleepMs(stepDelayMs)
+    await sendRawTerminalBytes(terminalId, '\r', runner)
   }
 }
 

@@ -27,6 +27,7 @@ import {
   isHandoffSessionTitle,
   looksLikeLocalAttentionNeeded,
   readLocalDevLock,
+  stripTerminalAnsi,
   TRANSIENT_ATTENTION_DEBOUNCE_MS,
   type CommandRunner
 } from '../board-data'
@@ -40,8 +41,10 @@ import {
   loadBoardSnapshot,
   parseAgentLaunchResult,
   parseLocalFilePaths,
+  replyToAgentTerminal,
   sanitizeTerminalTitle,
   saveAgentConfig,
+  selectAgentTerminalChoice,
   setOrcaTerminalTitle,
   stopAutopilot,
   submitIssueFromTui,
@@ -2908,4 +2911,310 @@ test('separate Handoff and Worktree agent config works across submitIssueFromTui
   } finally {
     rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+test('selectAgentTerminalChoice sends raw PTY arrow/CR sequences without --enter and supports Write-in custom text', async () => {
+  const calls: string[][] = []
+  const runner: CommandRunner = async (_cmd, args) => {
+    calls.push(args)
+    return { stdout: '{"ok":true}', stderr: '', exitCode: 0 }
+  }
+
+  // 1. Move down from index 0 to index 2 -> two Down arrows + CR, never --enter
+  await selectAgentTerminalChoice(
+    { terminalId: 'term_q1', activeIndex: 0, targetIndex: 2, stepDelayMs: 0 },
+    runner
+  )
+  assert.deepEqual(calls, [
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\x1b[B', '--json'],
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\x1b[B', '--json'],
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\r', '--json']
+  ])
+  for (const args of calls) {
+    assert.equal(args.includes('--enter'), false)
+  }
+
+  // 2. Move up from index 3 to index 1 -> two Up arrows + CR
+  calls.length = 0
+  await selectAgentTerminalChoice(
+    { terminalId: 'term_q1', activeIndex: 3, targetIndex: 1, stepDelayMs: 0 },
+    runner
+  )
+  assert.deepEqual(calls, [
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\x1b[A', '--json'],
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\x1b[A', '--json'],
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\r', '--json']
+  ])
+
+  // 3. Same index -> only CR
+  calls.length = 0
+  await selectAgentTerminalChoice(
+    { terminalId: 'term_q1', activeIndex: 1, targetIndex: 1, stepDelayMs: 0 },
+    runner
+  )
+  assert.deepEqual(calls, [['terminal', 'send', '--terminal', 'term_q1', '--text', '\r', '--json']])
+
+  // 4. Write-in custom input with attachment -> navigate to index 4, CR to activate, send payload, CR to submit
+  calls.length = 0
+  await selectAgentTerminalChoice(
+    {
+      terminalId: 'term_q1',
+      activeIndex: 0,
+      targetIndex: 4,
+      isCustomInput: true,
+      customText: '请看截图里的标签问题',
+      attachments: [
+        {
+          name: 'shot.png',
+          mimeType: 'image/png',
+          size: 123,
+          path: '/tmp/shot.png'
+        }
+      ],
+      stepDelayMs: 0
+    },
+    runner
+  )
+  assert.equal(calls.length, 7)
+  assert.deepEqual(calls.slice(0, 5), [
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\x1b[B', '--json'],
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\x1b[B', '--json'],
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\x1b[B', '--json'],
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\x1b[B', '--json'],
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '\r', '--json']
+  ])
+  const payloadArg = calls[5]?.[5] || ''
+  assert.ok(payloadArg.includes('请看截图里的标签问题'))
+  assert.ok(payloadArg.includes('/tmp/shot.png'))
+  assert.equal(payloadArg.includes('\n'), false)
+  assert.deepEqual(calls[6], ['terminal', 'send', '--terminal', 'term_q1', '--text', '\r', '--json'])
+  for (const args of calls) {
+    assert.equal(args.includes('--enter'), false)
+  }
+
+  // 5. Plain replyToAgentTerminal still uses --enter unchanged
+  calls.length = 0
+  await replyToAgentTerminal('term_q1', '普通纯文本回复', [], runner)
+  assert.deepEqual(calls, [
+    ['terminal', 'send', '--terminal', 'term_q1', '--text', '普通纯文本回复', '--enter', '--json']
+  ])
+})
+
+test('collectOrcaAgentState recovers full interactive Question stem from terminal screen when preview is truncated', async () => {
+  const repoPath = '/tmp/choice-menu-repo'
+  const nowMs = Date.parse('2026-12-05T08:30:00Z')
+  const truncatedPreview = [
+    '> 1. 选项一',
+    '  2. 选项二',
+    '  3. Write-in...',
+    '  ↑/↓ Navigate · enter Select · esc Skip'
+  ].join('\n')
+  const fullScreenTail = [
+    'Question',
+    '────────────────────────────────────────────────',
+    'Question 1/1: 请选择希望修复的交互表现？',
+    '',
+    '> 1. 选项一',
+    '  2. 选项二',
+    '  3. Write-in...',
+    '',
+    '  ↑/↓ Navigate · enter Select · esc Skip'
+  ]
+
+  const runner: CommandRunner = async (_cmd, args) => {
+    if (args[0] === 'agent' && args[1] === 'list') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            agents: [
+              {
+                agent: 'antigravity',
+                state: 'waiting',
+                title: 'github-issue-handoff: choice menu',
+                terminalId: 'term_choice_1',
+                paneKey: 'tab1:leaf1',
+                worktreeId: `repo::${repoPath}`,
+                worktreePath: repoPath,
+                workspace: 'choice-menu-repo',
+                preview: truncatedPreview,
+                updatedAt: nowMs - 10_000,
+                terminalConnected: true
+              }
+            ]
+          }
+        }),
+        stderr: '',
+        exitCode: 0
+      }
+    }
+    if (args[0] === 'terminal' && args[1] === 'list') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            terminals: [
+              {
+                handle: 'term_choice_1',
+                tabId: 'tab1',
+                leafId: 'leaf1',
+                worktreePath: repoPath,
+                preview: truncatedPreview
+              }
+            ]
+          }
+        }),
+        stderr: '',
+        exitCode: 0
+      }
+    }
+    if (args[0] === 'terminal' && args[1] === 'read') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { terminal: { tail: fullScreenTail } }
+        }),
+        stderr: '',
+        exitCode: 0
+      }
+    }
+    return { stdout: '', stderr: '', exitCode: 1 }
+  }
+
+  const state = await collectOrcaAgentState(repoPath, runner, {
+    nowMs,
+    transientDebounceMs: 0
+  })
+  assert.equal(state.questions.length, 1)
+  const item = state.questions[0]
+  assert.equal(item?.kind, 'agent-question')
+  if (item?.kind !== 'agent-question') throw new Error('expected agent-question')
+  assert.ok(item.choiceMenu, 'expected structured choiceMenu')
+  assert.equal(item.choiceMenu.prompt, 'Question 1/1: 请选择希望修复的交互表现？')
+  assert.equal(item.choiceMenu.activeIndex, 0)
+  assert.equal(item.choiceMenu.options.length, 3)
+  assert.equal(item.choiceMenu.options[2]?.isCustomInput, true)
+})
+
+test('reply modal renders interactive choice menu and supports keyboard, mouse, Write-in, and plain text fallback', async () => {
+  const choiceCalls: Array<Parameters<typeof selectAgentTerminalChoice>[0]> = []
+  const plainCalls: Array<{ terminalId: string; message: string }> = []
+
+  const tui = new IssueBoardTui('/tmp/choice-tui-test', {
+    writeOutput: () => {},
+    selectAgentChoice: async (params) => {
+      choiceCalls.push(params)
+    },
+    replyAgent: async (terminalId, message) => {
+      plainCalls.push({ terminalId, message })
+    }
+  })
+
+  const internal = tui as unknown as {
+    state: TuiState
+    dispatchAction: (action: string, payload?: unknown) => void
+    handleEvent: (ev: unknown) => void
+  }
+
+  const choiceItem = {
+    id: 'agent-term_menu',
+    kind: 'agent-question' as const,
+    title: 'antigravity question',
+    question: 'Question 1/1: 请选择修复方案\n> 1. 方案 A\n  2. 方案 B\n  3. Write-in...',
+    choiceMenu: {
+      prompt: 'Question 1/1: 请选择修复方案',
+      activeIndex: 0,
+      options: [
+        { index: 0, number: 1, label: '方案 A', isCustomInput: false },
+        { index: 1, number: 2, label: '方案 B', isCustomInput: false },
+        { index: 2, number: 3, label: 'Write-in...', isCustomInput: true }
+      ]
+    },
+    terminalId: 'term_menu',
+    workspaceId: 'ws-1',
+    agentName: 'antigravity',
+    state: 'waiting' as const,
+    updatedAt: '2026-12-05T08:30:00Z'
+  }
+
+  internal.state.snapshot = makeSampleSnapshot()
+  internal.state.snapshot.needsYou = [choiceItem]
+
+  // 1. Open reply modal -> defaults to choices focus at activeIndex 0, renders prompt + option hitboxes
+  internal.dispatchAction('open-reply', choiceItem)
+  assert.equal(internal.state.modal.type, 'reply')
+  if (internal.state.modal.type !== 'reply') throw new Error('expected reply modal')
+  assert.equal(internal.state.modal.selectedChoiceIndex, 0)
+  assert.equal(internal.state.modal.focusArea, 'choices')
+
+  const buf = renderTui(internal.state, 100, 28)
+  const renderedText = buf.renderLines().map(stripTerminalAnsi).join('\n')
+  assert.ok(renderedText.includes('Question 1/1: 请选择修复方案'))
+  assert.ok(renderedText.includes('1. 方案 A'))
+  assert.ok(renderedText.includes('3. Write-in...'))
+  const choiceHits = buf.hitBoxes.filter((h) => h.action === 'reply-select-choice')
+  assert.equal(choiceHits.length, 3)
+  assert.equal(buf.hitBoxes.some((h) => h.action === 'reply-focus-input'), true)
+  assert.equal(buf.cursor, null, 'cursor should be hidden while focus is on choice list')
+
+  // 2. Keyboard Down + Enter submits option index 1 via selectAgentChoice
+  internal.handleEvent({ type: 'key', key: 'down', raw: '\x1b[B' })
+  assert.equal(internal.state.modal.selectedChoiceIndex, 1)
+  internal.handleEvent({ type: 'key', key: 'enter', raw: '\r' })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(choiceCalls.length, 1)
+  assert.deepEqual(choiceCalls[0], {
+    terminalId: 'term_menu',
+    activeIndex: 0,
+    targetIndex: 1,
+    isCustomInput: false
+  })
+  assert.equal(internal.state.modal.type, 'none')
+
+  // 3. Mouse click on option 0 submits immediately
+  internal.dispatchAction('open-reply', choiceItem)
+  internal.dispatchAction('reply-select-choice', 0)
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(choiceCalls.length, 2)
+  assert.equal(choiceCalls[1]?.targetIndex, 0)
+  assert.equal(choiceCalls[1]?.isCustomInput, false)
+
+  // 4. Selecting Write-in focuses input box, shows cursor, and Enter submits custom text
+  internal.dispatchAction('open-reply', choiceItem)
+  internal.dispatchAction('reply-select-choice', 2)
+  assert.equal(internal.state.modal.type, 'reply')
+  if (internal.state.modal.type !== 'reply') throw new Error('expected reply modal')
+  assert.equal(internal.state.modal.focusArea, 'input')
+  const writeInBuf = renderTui(internal.state, 100, 28)
+  assert.notEqual(writeInBuf.cursor, null, 'cursor should be visible in input box for Write-in')
+  internal.handleEvent({ type: 'text', text: '自定义说明内容', raw: '自定义说明内容' })
+  internal.handleEvent({ type: 'key', key: 'enter', raw: '\r' })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(choiceCalls.length, 3)
+  assert.equal(choiceCalls[2]?.targetIndex, 2)
+  assert.equal(choiceCalls[2]?.isCustomInput, true)
+  assert.equal(choiceCalls[2]?.customText, '自定义说明内容')
+  assert.equal(plainCalls.length, 0)
+
+  // 5. Plain non-menu agent-question still uses free-text replyAgent unchanged
+  const plainItem = {
+    id: 'agent-term_plain',
+    kind: 'agent-question' as const,
+    title: 'plain question',
+    question: '是否继续执行部署？',
+    terminalId: 'term_plain',
+    workspaceId: 'ws-1',
+    agentName: 'codex',
+    state: 'waiting' as const,
+    updatedAt: '2026-12-05T08:31:00Z'
+  }
+  internal.dispatchAction('open-reply', plainItem)
+  assert.equal(internal.state.modal.type, 'reply')
+  if (internal.state.modal.type !== 'reply') throw new Error('expected reply modal')
+  assert.equal(internal.state.modal.focusArea, 'input')
+  internal.handleEvent({ type: 'text', text: '继续执行', raw: '继续执行' })
+  internal.handleEvent({ type: 'key', key: 'enter', raw: '\r' })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(plainCalls.length, 1)
+  assert.deepEqual(plainCalls[0], { terminalId: 'term_plain', message: '继续执行' })
 })

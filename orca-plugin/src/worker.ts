@@ -5,7 +5,7 @@ import {
   AgentAttentionStabilityTracker,
   buildSystemHealthAlerts,
   classifyAutopilotManagedSession,
-  extractTerminalQuestion,
+  extractTerminalQuestionDetails,
   fetchGithubIssuesWithStatus,
   findAutopilotConfigForRepo,
   hasAutopilotReceipt,
@@ -185,6 +185,7 @@ export default function activate(orca: OrcaWorkerApi) {
             continue
           }
 
+          const extracted = extractTerminalQuestionDetails(output)
           agentQuestions.push({
             id: `agent-${agent.terminalId}`,
             kind: 'agent-question',
@@ -199,7 +200,8 @@ export default function activate(orca: OrcaWorkerApi) {
                         en: `Agent in ${ws.name} needs your confirmation`,
                         zh: `${ws.name} 中的助手需要你确认`
                       }),
-            question: extractTerminalQuestion(output),
+            question: extracted.question,
+            ...(extracted.choiceMenu ? { choiceMenu: extracted.choiceMenu } : {}),
             terminalId: agent.terminalId,
             workspaceId: ws.id,
             agentName: agent.agent || 'Agent',
