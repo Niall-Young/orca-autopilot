@@ -173,6 +173,9 @@ def load_config(path: Path) -> dict[str, Any]:
     policy["pre_merge_commands"] = pre_merge_commands
     policy["require_ci"] = bool(policy.get("require_ci", True))
     policy["sync_local_branch"] = bool(policy.get("sync_local_branch", True))
+    policy["auto_push_local_branch"] = bool(
+        policy.get("auto_push_local_branch", publication == "auto-merge")
+    )
     max_conflict_resolutions = int(policy.get("max_conflict_resolutions", 2))
     if max_conflict_resolutions < 0:
         raise WatcherError("policy.max_conflict_resolutions must be non-negative")
@@ -2360,24 +2363,40 @@ def local_main_busy_reason(
     return None
 
 
+def _rev_list_counts(repo: Path, local_ref: str, remote_ref: str) -> tuple[int, int] | None:
+    counts = command(["git", "-C", str(repo), "rev-list", "--left-right", "--count", f"{local_ref}...{remote_ref}"])
+    if counts.returncode != 0:
+        return None
+    parts = counts.stdout.strip().split()
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
 def sync_local_base_branch(
     repo: Path,
     base_branch: str | None = None,
     *,
     fetch: bool = True,
+    auto_push: bool = False,
 ) -> dict[str, Any]:
     """Deterministically sync local base_branch with origin/<base_branch>.
 
-    Fast-forwards when local is strictly behind, and automatically rebases
-    diverged local commits when the working tree is clean and a read-only
-    merge-tree preflight proves there are zero conflicts. Never uses AI, never
-    force-resets, never overwrites uncommitted changes, and never leaves a
-    conflicted rebase in progress.
+    Fast-forwards when local is strictly behind, automatically rebases diverged
+    local commits when the working tree is clean and a read-only merge-tree
+    preflight proves there are zero conflicts, and (when ``auto_push=True``)
+    fast-forward pushes clean local commits ahead of ``origin/<base_branch>``.
+    Never uses AI, never force-pushes or force-resets, never overwrites
+    uncommitted changes, and never leaves a conflicted rebase in progress.
     """
     if not repo.is_dir():
         return {"status": "skipped", "reason": "repository path not found"}
     if active_local_dev_lock(repo) is not None:
         return {"status": "local-dev-skipped", "reason": "active local direct-dev session"}
+    did_fetch = False
     if fetch:
         fetched = command(["git", "-C", str(repo), "fetch", "origin"])
         if fetched.returncode != 0:
@@ -2385,6 +2404,7 @@ def sync_local_base_branch(
                 "status": "fetch-failed",
                 "reason": fetched.stderr.strip() or fetched.stdout.strip() or "git fetch origin failed",
             }
+        did_fetch = True
     branch = _resolve_local_base_branch(repo, base_branch)
     if not branch:
         return {"status": "skipped", "reason": "unknown base branch"}
@@ -2394,20 +2414,59 @@ def sync_local_base_branch(
         return {"status": "skipped", "branch": branch, "reason": f"origin/{branch} not found"}
     if command(["git", "-C", str(repo), "rev-parse", "--verify", local_ref]).returncode != 0:
         return {"status": "skipped", "branch": branch, "reason": f"local branch {branch} not found"}
-    counts = command(["git", "-C", str(repo), "rev-list", "--left-right", "--count", f"{local_ref}...{remote_ref}"])
-    if counts.returncode != 0:
+    counts = _rev_list_counts(repo, local_ref, remote_ref)
+    if counts is None:
         return {"status": "skipped", "branch": branch, "reason": "failed to compare local and remote refs"}
-    parts = counts.stdout.strip().split()
-    if len(parts) != 2:
-        return {"status": "skipped", "branch": branch, "reason": "unexpected rev-list output"}
-    try:
-        ahead, behind = int(parts[0]), int(parts[1])
-    except ValueError:
-        return {"status": "skipped", "branch": branch, "reason": "non-integer rev-list counts"}
-    if behind == 0:
-        return {"status": "up-to-date", "branch": branch, "ahead": ahead, "behind": 0}
+    ahead, behind = counts
     current_result = command(["git", "-C", str(repo), "branch", "--show-current"])
     current_branch = current_result.stdout.strip() if current_result.returncode == 0 else ""
+    if behind == 0:
+        if ahead == 0 or not auto_push:
+            return {"status": "up-to-date", "branch": branch, "ahead": ahead, "behind": 0}
+        if current_branch != branch:
+            return {
+                "status": "up-to-date",
+                "branch": branch,
+                "ahead": ahead,
+                "behind": 0,
+                "push_skipped": f"{current_branch or 'detached HEAD'} is checked out",
+            }
+        dirty = command(["git", "-C", str(repo), "status", "--porcelain"])
+        if dirty.returncode != 0 or dirty.stdout.strip() or _git_operation_in_progress(repo):
+            return {
+                "status": "dirty-skipped",
+                "branch": branch,
+                "ahead": ahead,
+                "behind": 0,
+                "reason": "working tree has uncommitted changes or an in-progress git operation",
+            }
+        if not did_fetch:
+            fetched = command(["git", "-C", str(repo), "fetch", "origin"])
+            if fetched.returncode != 0:
+                return {
+                    "status": "fetch-failed",
+                    "branch": branch,
+                    "ahead": ahead,
+                    "behind": 0,
+                    "reason": fetched.stderr.strip() or fetched.stdout.strip() or "git fetch origin failed",
+                }
+            refreshed = _rev_list_counts(repo, local_ref, remote_ref)
+            if refreshed is None:
+                return {"status": "skipped", "branch": branch, "reason": "failed to compare local and remote refs"}
+            ahead, behind = refreshed
+            if behind == 0 and ahead == 0:
+                return {"status": "up-to-date", "branch": branch, "ahead": 0, "behind": 0}
+        if behind == 0 and ahead > 0:
+            pushed = command(["git", "-C", str(repo), "push", "origin", branch])
+            if pushed.returncode == 0:
+                return {"status": "synced", "branch": branch, "ahead": ahead, "behind": 0, "mode": "auto-push"}
+            return {
+                "status": "push-failed",
+                "branch": branch,
+                "ahead": ahead,
+                "behind": 0,
+                "reason": pushed.stderr.strip() or pushed.stdout.strip() or f"git push origin {branch} failed",
+            }
     if ahead > 0:
         if current_branch != branch:
             return {
@@ -2441,6 +2500,28 @@ def sync_local_base_branch(
             }
         rebased = command(["git", "-C", str(repo), "rebase", remote_ref])
         if rebased.returncode == 0:
+            if auto_push:
+                post_counts = _rev_list_counts(repo, local_ref, remote_ref)
+                if post_counts is not None and post_counts[0] > 0 and post_counts[1] == 0:
+                    pushed = command(["git", "-C", str(repo), "push", "origin", branch])
+                    if pushed.returncode == 0:
+                        return {
+                            "status": "synced",
+                            "branch": branch,
+                            "ahead": ahead,
+                            "behind": behind,
+                            "mode": "auto-rebase-push",
+                        }
+                    return {
+                        "status": "synced",
+                        "branch": branch,
+                        "ahead": ahead,
+                        "behind": behind,
+                        "mode": "auto-rebase",
+                        "push_failed": (
+                            pushed.stderr.strip() or pushed.stdout.strip() or f"git push origin {branch} failed"
+                        ),
+                    }
             return {
                 "status": "synced",
                 "branch": branch,
@@ -2496,6 +2577,9 @@ def reconcile_pull_requests(
     merge_method = policy.get("merge_method", "squash")
     require_ci = bool(policy.get("require_ci", True))
     sync_local_branch = bool(policy.get("sync_local_branch", True))
+    auto_push_local_branch = bool(
+        policy.get("auto_push_local_branch", publication == "auto-merge")
+    )
     pre_merge_commands = list(policy.get("pre_merge_commands", []))
     orca_cli = config.get("orca", {}).get("cli")
     current = at or now()
@@ -2529,7 +2613,9 @@ def reconcile_pull_requests(
                 pass
             base_branch = str(pr.get("baseRefName") or "").strip() or None
             if sync_local_branch:
-                local_sync = sync_local_base_branch(repository["repo_path"], base_branch, fetch=True)
+                local_sync = sync_local_base_branch(
+                    repository["repo_path"], base_branch, fetch=True, auto_push=auto_push_local_branch
+                )
                 synced_repos.add(Path(repository["repo_path"]))
             else:
                 command(["git", "-C", str(repository["repo_path"]), "fetch", "origin"])
@@ -2704,7 +2790,9 @@ def reconcile_pull_requests(
             pass
         base_branch = str(pr.get("baseRefName") or "").strip() or None
         if sync_local_branch:
-            local_sync = sync_local_base_branch(repository["repo_path"], base_branch, fetch=True)
+            local_sync = sync_local_base_branch(
+                repository["repo_path"], base_branch, fetch=True, auto_push=auto_push_local_branch
+            )
             synced_repos.add(Path(repository["repo_path"]))
         else:
             command(["git", "-C", str(repository["repo_path"]), "fetch", "origin"])
@@ -2716,7 +2804,7 @@ def reconcile_pull_requests(
         for repository in config.get("repositories", []):
             repo_path = Path(repository["repo_path"])
             if repo_path not in synced_repos:
-                sync_local_base_branch(repo_path, None, fetch=False)
+                sync_local_base_branch(repo_path, None, fetch=False, auto_push=auto_push_local_branch)
                 synced_repos.add(repo_path)
     return updated
 

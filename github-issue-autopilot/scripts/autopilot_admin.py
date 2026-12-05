@@ -232,6 +232,7 @@ def build_config(repo: Path, metadata: dict[str, Any], login: str, orca: str, la
                  pre_merge_commands: list[str] | None = None,
                  require_ci: bool = True,
                  sync_local_branch: bool = True,
+                 auto_push_local_branch: bool | None = None,
                  worker_mode: str = "standard") -> dict[str, Any]:
     return {
         "schema_version": 3,
@@ -249,6 +250,11 @@ def build_config(repo: Path, metadata: dict[str, Any], login: str, orca: str, la
             "pre_merge_commands": list(pre_merge_commands or []),
             "require_ci": bool(require_ci),
             "sync_local_branch": bool(sync_local_branch),
+            "auto_push_local_branch": (
+                publication == "auto-merge"
+                if auto_push_local_branch is None
+                else bool(auto_push_local_branch)
+            ),
             "worker_mode": worker_mode if worker_mode in {"standard", "lite"} else "standard",
             "max_risk": "medium",
         },

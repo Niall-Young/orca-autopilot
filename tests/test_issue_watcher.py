@@ -2135,6 +2135,85 @@ class IssueWatcherTests(unittest.TestCase):
         merge_mock.assert_called_once_with("https://github.com/owner/repo/pull/90", "squash")
         self.assertEqual("merged", updated_ok[0]["status"])
 
+    def test_sync_local_base_branch_auto_pushes_clean_ahead_and_rebased_commits(self) -> None:
+        bare = self.root / "origin-push.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", str(bare)], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "push", "-u", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        # Create a clean local commit ahead of origin/main
+        (self.repo / "local-ahead.txt").write_text("ahead\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "local-ahead.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "local ahead commit"], check=True,
+                       stdout=subprocess.PIPE)
+        local_head = WATCHER.git(self.repo, "rev-parse", "HEAD")
+
+        # 1. auto_push=False preserves existing behavior (no push)
+        no_push = WATCHER.sync_local_base_branch(self.repo, "main", fetch=False, auto_push=False)
+        self.assertEqual("up-to-date", no_push["status"])
+        self.assertEqual(1, no_push["ahead"])
+
+        # 2. Dirty working tree skips auto-push
+        dirty = self.repo / "wip.txt"
+        dirty.write_text("wip\n", encoding="utf-8")
+        dirty_res = WATCHER.sync_local_base_branch(self.repo, "main", fetch=False, auto_push=True)
+        self.assertEqual("dirty-skipped", dirty_res["status"])
+        dirty.unlink()
+
+        # 3. Clean working tree auto-pushes fast-forward
+        pushed = WATCHER.sync_local_base_branch(self.repo, "main", fetch=False, auto_push=True)
+        self.assertEqual("synced", pushed["status"])
+        self.assertEqual("auto-push", pushed["mode"])
+        remote_head = subprocess.run(
+            ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/main"],
+            check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout.strip()
+        self.assertEqual(local_head, remote_head)
+
+        # 4. Diverged conflict-free commits auto-rebase AND push
+        clone = self.root / "remote-clone-push"
+        subprocess.run(["git", "clone", str(bare), str(clone)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(clone), "config", "user.name", "Remote User"], check=True)
+        subprocess.run(["git", "-C", str(clone), "config", "user.email", "remote@example.com"], check=True)
+        (clone / "remote-only.txt").write_text("remote\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(clone), "add", "remote-only.txt"], check=True)
+        subprocess.run(["git", "-C", str(clone), "commit", "-m", "remote commit"], check=True,
+                       stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(clone), "push", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        (self.repo / "local-only.txt").write_text("local\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "local-only.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "local diverged commit"], check=True,
+                       stdout=subprocess.PIPE)
+
+        rebased_push = WATCHER.sync_local_base_branch(self.repo, "main", fetch=False, auto_push=True)
+        self.assertEqual("synced", rebased_push["status"])
+        self.assertEqual("auto-rebase-push", rebased_push["mode"])
+        final_local = WATCHER.git(self.repo, "rev-parse", "HEAD")
+        final_remote = subprocess.run(
+            ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/main"],
+            check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout.strip()
+        self.assertEqual(final_local, final_remote)
+
+        # 5. load_config defaults auto_push_local_branch based on publication mode
+        cfg_path = self.root / "auto-push-policy.json"
+        raw = self.config()
+        raw["policy"]["publication"] = "pr-only"
+        raw["policy"].pop("auto_push_local_branch", None)
+        raw["repositories"][0]["repo_path"] = str(self.repo)
+        raw["state_db"] = str(self.root / "state-ap.sqlite3")
+        cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+        loaded_pr_only = WATCHER.load_config(cfg_path)
+        self.assertFalse(loaded_pr_only["policy"]["auto_push_local_branch"])
+        raw["policy"]["publication"] = "auto-merge"
+        cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+        loaded_auto_merge = WATCHER.load_config(cfg_path)
+        self.assertTrue(loaded_auto_merge["policy"]["auto_push_local_branch"])
+
 
 if __name__ == "__main__":
     unittest.main()
