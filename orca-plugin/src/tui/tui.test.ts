@@ -18,6 +18,7 @@ import {
 } from './commands'
 import { InputParser } from './input'
 import {
+  AgentAttentionStabilityTracker,
   buildSystemHealthAlerts,
   extractGithubIssueNumbers,
   extractTerminalQuestion,
@@ -26,6 +27,7 @@ import {
   isHandoffSessionTitle,
   looksLikeLocalAttentionNeeded,
   readLocalDevLock,
+  TRANSIENT_ATTENTION_DEBOUNCE_MS,
   type CommandRunner
 } from '../board-data'
 import {
@@ -704,13 +706,14 @@ test('collectOrcaAgentState resolves real term_ handle via paneKey and surfaces 
   assert.equal(pending.has('term_real_123'), true)
 
   // 2. Agent finishes turn (state: "done") with a clarifying question and no Issue URL:
-  //    stays visible in inProgress as "Skill 等待确认" AND appears in needsYou with real term_ handle!
+  //    briefly debounced at +0ms, then stays visible in inProgress as "Skill 等待确认" AND appears in needsYou with real term_ handle!
   const questionPreview =
     '请确认您的期望更接近哪种方案：\n1. 默认关闭 Skill 提单\n2. 新增第 3 个独立开关\n> Auto mode: edits\n? for shortcuts'
   const waitingSnap = await loadBoardSnapshot(
     repoPath,
     pending,
-    makeRunner({ agentState: 'done', preview: questionPreview })
+    makeRunner({ agentState: 'done', preview: questionPreview }),
+    { nowMs: nowMs + TRANSIENT_ATTENTION_DEBOUNCE_MS + 1_000 }
   )
   assert.equal(waitingSnap.inProgress.length, 1)
   assert.equal(waitingSnap.inProgress[0]?.statusLabel, 'Skill 等待确认 (antigravity)')
@@ -725,11 +728,12 @@ test('collectOrcaAgentState resolves real term_ handle via paneKey and surfaces 
   }
   assert.equal(pending.has('term_real_123'), true)
 
-  // 3. Even if pendingHandoffs is empty (e.g. TUI restarted), unanswered handoff is still discovered
+  // 3. Even if pendingHandoffs is empty (e.g. TUI restarted), unanswered handoff is still discovered once stable
   const discoveredSnap = await loadBoardSnapshot(
     repoPath,
     new Map(),
-    makeRunner({ agentState: 'done', preview: questionPreview })
+    makeRunner({ agentState: 'done', preview: questionPreview }),
+    { nowMs: nowMs + TRANSIENT_ATTENTION_DEBOUNCE_MS + 1_000 }
   )
   assert.equal(discoveredSnap.inProgress.length, 1)
   assert.equal(discoveredSnap.inProgress[0]?.statusLabel, 'Skill 等待确认 (antigravity)')
@@ -754,16 +758,18 @@ test('collectOrcaAgentState resolves real term_ handle via paneKey and surfaces 
           labels: [{ name: 'agent-ready' }]
         }
       ]
-    })
+    }),
+    { nowMs: nowMs + TRANSIENT_ATTENTION_DEBOUNCE_MS + 1_000 }
   )
   assert.equal(pending.has('term_real_123'), false)
   assert.equal(createdSnap.needsYou.length, 0)
   assert.equal(createdSnap.inProgress.some((it) => it.issueNumber === 15), true)
 
-  // 5. Explicit waiting agent resolves real term_ handle instead of stale paneKey
+  // 5. Explicit waiting agent resolves real term_ handle instead of stale paneKey once stable
   const explicitWait = await collectOrcaAgentState(
     repoPath,
-    makeRunner({ agentState: 'waiting', preview: '是否允许执行数据库迁移？' })
+    makeRunner({ agentState: 'waiting', preview: '是否允许执行数据库迁移？' }),
+    { nowMs: nowMs + TRANSIENT_ATTENTION_DEBOUNCE_MS + 1_000 }
   )
   assert.equal(explicitWait.questions.length, 1)
   assert.equal(
@@ -2088,39 +2094,42 @@ test('local direct sessions recover from lock, surface done/stalled/exit issues 
     assert.equal(hydratedSnap.inProgress[0]?.statusLabel, '本地直改中 (codex)')
     assert.equal(hydratedSnap.needsYou.length, 0)
 
-    // 3. When /local stops in done while lock still exists (e.g., tests failed), surface in needsYou
-    const doneWithLockSnap = await loadBoardSnapshot(
-      root,
-      pending,
-      makeRunner({
-        agents: [
-          {
-            orcaSessionId: 'sess-local',
-            agent: 'codex',
-            state: 'done',
-            worktreeId: `wt::${root}`,
-            workspace: 'main',
-            paneKey: 't1:l1',
-            title: '本地修复按钮对齐',
-            lastAssistantMessage: '测试失败：render.test.ts 报错，是否跳过快照检查？',
-            updatedAt: nowMs + 5_000
-          }
-        ],
-        terminals: [
-          {
-            handle: 'term_local_rec',
-            worktreeId: `wt::${root}`,
-            worktreePath: root,
-            tabId: 't1',
-            leafId: 'l1',
-            connected: true,
-            lastOutputAt: nowMs + 5_000,
-            preview: '测试失败：render.test.ts 报错，是否跳过快照检查？'
-          }
-        ]
-      }),
-      { nowMs: nowMs + 5_000 }
-    )
+    // 3. When /local stops in done while lock still exists (e.g., tests failed), debounce briefly then surface in needsYou
+    const doneWithLockRunner = makeRunner({
+      agents: [
+        {
+          orcaSessionId: 'sess-local',
+          agent: 'codex',
+          state: 'done',
+          worktreeId: `wt::${root}`,
+          workspace: 'main',
+          paneKey: 't1:l1',
+          title: '本地修复按钮对齐',
+          lastAssistantMessage: '测试失败：render.test.ts 报错，是否跳过快照检查？',
+          updatedAt: nowMs + 5_000
+        }
+      ],
+      terminals: [
+        {
+          handle: 'term_local_rec',
+          worktreeId: `wt::${root}`,
+          worktreePath: root,
+          tabId: 't1',
+          leafId: 'l1',
+          connected: true,
+          lastOutputAt: nowMs + 5_000,
+          preview: '测试失败：render.test.ts 报错，是否跳过快照检查？'
+        }
+      ]
+    })
+    const transientDoneSnap = await loadBoardSnapshot(root, pending, doneWithLockRunner, {
+      nowMs: nowMs + 5_000
+    })
+    assert.equal(transientDoneSnap.needsYou.length, 0)
+
+    const doneWithLockSnap = await loadBoardSnapshot(root, pending, doneWithLockRunner, {
+      nowMs: nowMs + 5_000 + TRANSIENT_ATTENTION_DEBOUNCE_MS + 1_000
+    })
     assert.equal(doneWithLockSnap.inProgress[0]?.statusLabel, '本地直改等待确认 (codex)')
     assert.equal(doneWithLockSnap.needsYou.length, 1)
     assert.equal(doneWithLockSnap.needsYou[0]?.kind, 'agent-question')
@@ -2200,7 +2209,7 @@ test('local direct sessions recover from lock, surface done/stalled/exit issues 
     assert.equal(cleanDoneSnap.inProgress.length, 0)
     assert.equal(cleanDoneSnap.needsYou.length, 0)
 
-    // 6. Manually opened local Agent sessions in primary repoPath appear in inProgress & surface errors in needsYou
+    // 6. Manually opened local Agent sessions in primary repoPath NEVER enter needsYou in any state
     const manualSnap = await loadBoardSnapshot(
       root,
       new Map(),
@@ -2288,13 +2297,11 @@ test('local direct sessions recover from lock, surface done/stalled/exit issues 
           }
         ]
       }),
-      { nowMs }
+      { nowMs: nowMs + TRANSIENT_ATTENTION_DEBOUNCE_MS + 1_000 }
     )
-    assert.equal(manualSnap.inProgress.length, 2)
+    assert.equal(manualSnap.inProgress.length, 1)
     assert.ok(manualSnap.inProgress.some((i) => i.title === '重构配置加载逻辑' && i.statusLabel === '本地会话中 (claude)'))
-    assert.ok(manualSnap.inProgress.some((i) => i.title === '修复本地单测' && i.statusLabel === '本地会话需确认 (codex)'))
-    assert.equal(manualSnap.needsYou.length, 1)
-    assert.equal(manualSnap.needsYou[0]?.title, '修复本地单测')
+    assert.equal(manualSnap.needsYou.length, 0)
 
     // 7. renderTui shows "重新直改" for local-exited alert and retry action switches composer to local mode
     const localAlert = {
@@ -2481,5 +2488,191 @@ test('IssueBoardTui preserves inline attachments across multi-file paste and sla
     assert.equal(internal.state.composer.attachments.length, 2)
   } finally {
     rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('loadBoardSnapshot and collectOrcaAgentState exclude manual sessions from needsYou and debounce transient states on managed sessions', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-tui-issue26-'))
+  mkdirSync(join(root, '.git'), { recursive: true })
+  const baseMs = Date.parse('2026-12-05T07:00:00Z')
+
+  try {
+    const makeRunner = (opts: {
+      agents: Array<Record<string, unknown>>
+      terminals: Array<Record<string, unknown>>
+    }): CommandRunner => {
+      return async (cmd, args) => {
+        if (cmd === 'git' && args.includes('--show-toplevel')) {
+          return { stdout: `${root}\n`, stderr: '', exitCode: 0 }
+        }
+        if (cmd === 'git' && args.includes('get-url')) {
+          return { stdout: 'https://github.com/Niall-Young/orca-autopilot.git\n', stderr: '', exitCode: 0 }
+        }
+        if (cmd === 'gh' && args[0] === 'issue') {
+          return { stdout: '[]', stderr: '', exitCode: 0 }
+        }
+        if (cmd === 'gh' && args[0] === 'pr') {
+          return { stdout: '[]', stderr: '', exitCode: 0 }
+        }
+        if (cmd === 'orca' && args[0] === 'agent' && args[1] === 'installed') {
+          return {
+            stdout: JSON.stringify({ result: { agents: [{ id: 'antigravity', default: true }] } }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        if (cmd === 'orca' && args[0] === 'agent' && args[1] === 'list') {
+          return { stdout: JSON.stringify({ result: { agents: opts.agents } }), stderr: '', exitCode: 0 }
+        }
+        if (cmd === 'orca' && args[0] === 'terminal' && args[1] === 'list') {
+          return { stdout: JSON.stringify({ result: { terminals: opts.terminals } }), stderr: '', exitCode: 0 }
+        }
+        return { stdout: '', stderr: '', exitCode: 1 }
+      }
+    }
+
+    // 1. Unmanaged manual antigravity session in primary repo across waiting/blocked/permission/idle/done
+    for (const state of ['waiting', 'blocked', 'permission', 'idle', 'done']) {
+      const runner = makeRunner({
+        agents: [
+          {
+            orcaSessionId: `sess-manual-${state}`,
+            agent: 'antigravity',
+            state,
+            worktreeId: `wt::${root}`,
+            workspace: 'main',
+            paneKey: 'm1:l1',
+            title: '现在这里有2个 PR，你看看',
+            lastAssistantMessage: '1. 直接在 GitHub 上给这两个 PR 写 Review 评论，还是？',
+            updatedAt: baseMs - 60_000
+          }
+        ],
+        terminals: [
+          {
+            handle: 'term_manual_pr',
+            worktreeId: `wt::${root}`,
+            worktreePath: root,
+            tabId: 'm1',
+            leafId: 'l1',
+            connected: true,
+            lastOutputAt: baseMs - 60_000,
+            preview: '1. 直接在 GitHub 上给这两个 PR 写 Review 评论，还是？'
+          }
+        ]
+      })
+
+      const collected = await collectOrcaAgentState(root, runner, { nowMs: baseMs })
+      assert.equal(collected.questions.length, 0, `collectOrcaAgentState should ignore manual ${state}`)
+
+      const snap = await loadBoardSnapshot(root, new Map(), runner, { nowMs: baseMs })
+      assert.equal(snap.needsYou.length, 0, `loadBoardSnapshot should ignore manual ${state}`)
+    }
+
+    // 2. Managed handoff session flickering working -> waiting -> working does not flash in needsYou,
+    //    then surfaces once waiting persists past debounce, and permission surfaces immediately.
+    const tracker = new AgentAttentionStabilityTracker()
+    const pending = new Map<string, PendingHandoff>([
+      [
+        'term_handoff_1',
+        {
+          terminalId: 'term_handoff_1',
+          paneKey: 'h1:l1',
+          orcaSessionId: 'sess-handoff-1',
+          repoPath: root,
+          title: '优化提单体验',
+          agent: 'antigravity',
+          startedAt: new Date(baseMs - 60_000).toISOString(),
+          startedMs: baseMs - 60_000
+        }
+      ]
+    ])
+
+    const makeManagedRunner = (state: string, updatedAt: number, msg = '是否继续创建 Issue？') =>
+      makeRunner({
+        agents: [
+          {
+            orcaSessionId: 'sess-handoff-1',
+            agent: 'antigravity',
+            state,
+            worktreeId: `wt::${root}`,
+            workspace: 'main',
+            paneKey: 'h1:l1',
+            title: '请严格按照 github-issue-handoff Skill',
+            lastAssistantMessage: msg,
+            updatedAt
+          }
+        ],
+        terminals: [
+          {
+            handle: 'term_handoff_1',
+            worktreeId: `wt::${root}`,
+            worktreePath: root,
+            tabId: 'h1',
+            leafId: 'l1',
+            connected: true,
+            lastOutputAt: updatedAt,
+            preview: msg
+          }
+        ]
+      })
+
+    // T+0s: working
+    const s1 = await loadBoardSnapshot(root, pending, makeManagedRunner('working', baseMs), {
+      nowMs: baseMs,
+      attentionTracker: tracker
+    })
+    assert.equal(s1.needsYou.length, 0)
+
+    // T+3s: transient waiting -> suppressed
+    const s2 = await loadBoardSnapshot(root, pending, makeManagedRunner('waiting', baseMs + 3_000), {
+      nowMs: baseMs + 3_000,
+      attentionTracker: tracker
+    })
+    assert.equal(s2.needsYou.length, 0)
+
+    // T+6s: recovers to working -> still empty, debounce reset
+    const s3 = await loadBoardSnapshot(root, pending, makeManagedRunner('working', baseMs + 6_000), {
+      nowMs: baseMs + 6_000,
+      attentionTracker: tracker
+    })
+    assert.equal(s3.needsYou.length, 0)
+
+    // T+10s: enters waiting again -> suppressed at +0s
+    const s4 = await loadBoardSnapshot(root, pending, makeManagedRunner('waiting', baseMs + 10_000), {
+      nowMs: baseMs + 10_000,
+      attentionTracker: tracker
+    })
+    assert.equal(s4.needsYou.length, 0)
+
+    // T+21s: still waiting past 10s debounce -> surfaces in needsYou
+    const s5 = await loadBoardSnapshot(root, pending, makeManagedRunner('waiting', baseMs + 10_000), {
+      nowMs: baseMs + 10_000 + TRANSIENT_ATTENTION_DEBOUNCE_MS + 1_000,
+      attentionTracker: tracker
+    })
+    assert.equal(s5.needsYou.length, 1)
+    assert.equal(s5.needsYou[0]?.kind, 'agent-question')
+    assert.equal(s5.needsYou[0]?.title, '优化提单体验')
+
+    // T+25s: returns to working, then T+26s hits permission -> surfaces immediately without waiting
+    await loadBoardSnapshot(root, pending, makeManagedRunner('working', baseMs + 25_000), {
+      nowMs: baseMs + 25_000,
+      attentionTracker: tracker
+    })
+    const sPerm = await loadBoardSnapshot(
+      root,
+      pending,
+      makeManagedRunner('permission', baseMs + 26_000, '允许运行 git status？'),
+      {
+        nowMs: baseMs + 26_000,
+        attentionTracker: tracker
+      }
+    )
+    assert.equal(sPerm.needsYou.length, 1)
+    assert.equal(sPerm.needsYou[0]?.kind, 'agent-question')
+    if (sPerm.needsYou[0]?.kind === 'agent-question') {
+      assert.equal(sPerm.needsYou[0].state, 'permission')
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

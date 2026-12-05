@@ -5,6 +5,7 @@
 // and macOS clipboard screenshot paste (^V).
 
 import { basename, resolve } from 'node:path'
+import { AgentAttentionStabilityTracker } from '../board-data'
 import { getLocale, normalizeLocaleTag, pick, saveLocalePreference, type Locale } from '../i18n'
 import type { IssueKind, NeedsYouItem, SavedAttachment, SubmitMode } from '../protocol'
 import {
@@ -99,6 +100,7 @@ export class IssueBoardTui {
   private currentTerminalTitle = ''
   private readonly pendingHandoffs = new Map<string, PendingHandoff>()
   private readonly dismissedAlertIds = new Set<string>()
+  private readonly attentionTracker = new AgentAttentionStabilityTracker()
   private readonly parser = new InputParser()
   private state: TuiState
   private lastBuffer: ScreenBuffer | null = null
@@ -326,7 +328,8 @@ export class IssueBoardTui {
     }
     try {
       const snap = await loadBoardSnapshot(this.targetPath, this.pendingHandoffs, undefined, {
-        dismissedAlertIds: this.dismissedAlertIds
+        dismissedAlertIds: this.dismissedAlertIds,
+        attentionTracker: this.attentionTracker
       })
       this.state.snapshot = snap
       this.state.loading = false

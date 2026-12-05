@@ -1284,6 +1284,195 @@ export function isHandoffSessionTitle(title: string | undefined | null): boolean
   )
 }
 
+export function normalizeComparablePath(p: string): string {
+  const unified = resolve(p).replace(/\\/g, '/')
+  return process.platform === 'win32' ? unified.toLowerCase() : unified
+}
+
+export type AutopilotSessionCandidate = {
+  terminalId?: string | null
+  paneKey?: string | null
+  orcaSessionId?: string | null
+  agent?: string | null
+  title?: string | null
+  worktreeId?: string | null
+  worktreePath?: string | null
+  updatedAt?: number | null
+}
+
+export type AutopilotSessionOwnership =
+  | { kind: 'repair'; row: LedgerIssueRow }
+  | { kind: 'handoff' }
+  | { kind: 'local'; lock?: LocalDevLockInfo | null }
+  | null
+
+/**
+ * Determine whether an Orca agent session belongs to Autopilot (active ledger repair worker,
+ * Skill handoff session, or `/local` direct-edit session). Unmanaged manual sessions return null
+ * and must never enter the Needs You queue or status-bar pending count.
+ */
+export function classifyAutopilotManagedSession(params: {
+  agent: AutopilotSessionCandidate
+  repoPath: string
+  activeRepairRows: readonly LedgerIssueRow[]
+  localLock?: LocalDevLockInfo | null
+  trackedHandoffKeys?: ReadonlySet<string>
+  trackedLocalKeys?: ReadonlySet<string>
+}): AutopilotSessionOwnership {
+  const { agent, repoPath, activeRepairRows, localLock, trackedHandoffKeys, trackedLocalKeys } =
+    params
+  const keys = [agent.terminalId, agent.paneKey, agent.orcaSessionId].filter(
+    (k): k is string => Boolean(k && k.trim())
+  )
+
+  if (trackedLocalKeys && keys.some((k) => trackedLocalKeys.has(k))) {
+    return { kind: 'local', lock: localLock ?? null }
+  }
+
+  if (trackedHandoffKeys && keys.some((k) => trackedHandoffKeys.has(k))) {
+    return { kind: 'handoff' }
+  }
+
+  if (isHandoffSessionTitle(agent.title)) {
+    return { kind: 'handoff' }
+  }
+
+  const normalizedAgentWtPath = agent.worktreePath
+    ? normalizeComparablePath(agent.worktreePath)
+    : null
+  const matchedRepairRow = activeRepairRows.find((r) => {
+    if (r.orca_worktree_id && agent.worktreeId && r.orca_worktree_id === agent.worktreeId) {
+      return true
+    }
+    if (
+      r.worktree_path &&
+      normalizedAgentWtPath &&
+      normalizeComparablePath(r.worktree_path) === normalizedAgentWtPath
+    ) {
+      return true
+    }
+    if (
+      !r.orca_worktree_id &&
+      !r.worktree_path &&
+      agent.title &&
+      agent.title.includes(`#${r.issue_number}`)
+    ) {
+      return true
+    }
+    return false
+  })
+  if (matchedRepairRow) {
+    return { kind: 'repair', row: matchedRepairRow }
+  }
+
+  if (localLock) {
+    const normalizedRepoPath = normalizeComparablePath(repoPath)
+    const isPrimaryRepo = !normalizedAgentWtPath || normalizedAgentWtPath === normalizedRepoPath
+    if (isPrimaryRepo) {
+      const lockHasExplicitKey = Boolean(
+        localLock.terminalId || localLock.paneKey || localLock.orcaSessionId
+      )
+      if (lockHasExplicitKey) {
+        const matchedExplicit = Boolean(
+          (localLock.terminalId && agent.terminalId === localLock.terminalId) ||
+            (localLock.paneKey && agent.paneKey === localLock.paneKey) ||
+            (localLock.orcaSessionId && agent.orcaSessionId === localLock.orcaSessionId)
+        )
+        if (matchedExplicit) {
+          return { kind: 'local', lock: localLock }
+        }
+      } else {
+        const agentMatches =
+          !localLock.agent ||
+          !agent.agent ||
+          localLock.agent.trim().toLowerCase() === agent.agent.trim().toLowerCase()
+        const lockStartedMs = localLock.startedAt ? Date.parse(localLock.startedAt) : NaN
+        const timeMatches =
+          !Number.isFinite(lockStartedMs) ||
+          typeof agent.updatedAt !== 'number' ||
+          !Number.isFinite(agent.updatedAt) ||
+          agent.updatedAt >= lockStartedMs - 5_000
+        if (agentMatches && timeMatches) {
+          return { kind: 'local', lock: localLock }
+        }
+      }
+    }
+  }
+
+  return null
+}
+
+export const TRANSIENT_ATTENTION_DEBOUNCE_MS = 10_000
+
+export type AttentionStabilityResult = {
+  stable: boolean
+  remainingMs: number
+}
+
+/**
+ * Debounces transient `waiting` / `idle` / `done` states on Autopilot-managed sessions so brief
+ * tool-call or turn transitions do not flash in the Needs You queue or status bar.
+ * Explicit `blocked` and `permission` states surface immediately.
+ */
+export class AgentAttentionStabilityTracker {
+  private readonly pendingSince = new Map<string, { state: string; firstSeenMs: number }>()
+  private readonly lastActiveMs = new Map<string, number>()
+
+  evaluate(params: {
+    sessionKey: string
+    state: string
+    stateSinceMs?: number | null
+    nowMs?: number
+    debounceMs?: number
+  }): AttentionStabilityResult {
+    const nowMs = params.nowMs ?? Date.now()
+    const debounceMs = Math.max(0, params.debounceMs ?? TRANSIENT_ATTENTION_DEBOUNCE_MS)
+    const state = (params.state || '').trim().toLowerCase()
+    const key = params.sessionKey
+
+    if (state === 'blocked' || state === 'permission') {
+      this.pendingSince.delete(key)
+      return { stable: true, remainingMs: 0 }
+    }
+
+    if (state !== 'waiting' && state !== 'idle' && state !== 'done') {
+      this.pendingSince.delete(key)
+      this.lastActiveMs.set(key, nowMs)
+      return { stable: false, remainingMs: 0 }
+    }
+
+    let entry = this.pendingSince.get(key)
+    if (!entry) {
+      const sawWorkingBefore = this.lastActiveMs.has(key)
+      const validStateSince =
+        typeof params.stateSinceMs === 'number' &&
+        Number.isFinite(params.stateSinceMs) &&
+        params.stateSinceMs > 0 &&
+        params.stateSinceMs <= nowMs
+      const initialSince = !sawWorkingBefore && validStateSince ? params.stateSinceMs : nowMs
+      entry = { state, firstSeenMs: initialSince }
+      this.pendingSince.set(key, entry)
+    } else {
+      entry.state = state
+    }
+
+    const elapsedMs = Math.max(0, nowMs - entry.firstSeenMs)
+    if (elapsedMs >= debounceMs) {
+      return { stable: true, remainingMs: 0 }
+    }
+    return { stable: false, remainingMs: debounceMs - elapsedMs }
+  }
+
+  prune(activeKeys: ReadonlySet<string>): void {
+    for (const key of this.pendingSince.keys()) {
+      if (!activeKeys.has(key)) this.pendingSince.delete(key)
+    }
+    for (const key of this.lastActiveMs.keys()) {
+      if (!activeKeys.has(key)) this.lastActiveMs.delete(key)
+    }
+  }
+}
+
 export function extractGithubIssueNumbers(
   text: string,
   repository?: string | null

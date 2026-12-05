@@ -7,10 +7,12 @@ import { basename, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { pick } from '../i18n'
 import {
+  AgentAttentionStabilityTracker,
   buildAutopilotInstallArgs,
   buildHandoffPrompt,
   buildLocalDevPrompt,
   buildSystemHealthAlerts,
+  classifyAutopilotManagedSession,
   createAgentReadyIssue,
   defaultRunner,
   extractTerminalQuestion,
@@ -28,12 +30,16 @@ import {
   LOCAL_DEV_LOCK_FILENAME,
   looksLikeLocalAttentionNeeded,
   mergeBoardItems,
+  normalizeComparablePath,
   readLedgerIssues,
   readLocalDevLock,
   resolveGitRepository,
   resolvePreferredAgent,
+  TRANSIENT_ATTENTION_DEBOUNCE_MS,
   type AutopilotConfigInfo,
-  type CommandRunner
+  type CommandRunner,
+  type LedgerIssueRow,
+  type LocalDevLockInfo
 } from '../board-data'
 import type {
   BoardSnapshot,
@@ -135,11 +141,6 @@ function resolvePluginRootFromTui(): string {
     // ignore
   }
   return process.cwd()
-}
-
-function normalizeComparablePath(p: string): string {
-  const unified = resolve(p).replace(/\\/g, '/')
-  return process.platform === 'win32' ? unified.toLowerCase() : unified
 }
 
 function matchesProject(
@@ -270,9 +271,68 @@ export function parseAgentLaunchResult(stdout: string): ParsedAgentLaunch {
   }
 }
 
+async function buildExplicitWaitQuestion(params: {
+  resolved: ResolvedOrcaAgent
+  titleOverride?: string
+  runner: CommandRunner
+}): Promise<Extract<NeedsYouItem, { kind: 'agent-question' }>> {
+  const { resolved, titleOverride, runner } = params
+  const handle = resolved.handle
+  let question = resolved.lastAssistantMessage
+  if (!question && resolved.preview) {
+    question = extractTerminalQuestion(resolved.preview)
+  }
+  if (!question && handle) {
+    const terminalText = await readTerminalText(handle, runner)
+    if (terminalText) {
+      question = extractTerminalQuestion(terminalText)
+    }
+  }
+  if (!question) {
+    question = pick({
+      es: 'El agente espera tu confirmación. Podés responderle directamente o pulsar «Aprobar y seguir».',
+      en: 'Background agent is waiting for your input. Reply directly or click "Approve & continue".',
+      zh: '后台助手正在等待你的确认或输入，可以直接回复指示，或点击「同意继续」。'
+    })
+  }
+  return {
+    id: `agent-${handle || resolved.orcaSessionId || Math.random().toString(36).slice(2)}`,
+    kind: 'agent-question',
+    title:
+      titleOverride ||
+      resolved.title ||
+      pick({
+        es: `El agente en ${resolved.workspace} necesita tu confirmación`,
+        en: `Agent in ${resolved.workspace} needs your confirmation`,
+        zh: `${resolved.workspace} 中的助手需要你确认`
+      }),
+    question,
+    terminalId: handle,
+    workspaceId: resolved.worktreeId,
+    agentName: resolved.agent,
+    state:
+      resolved.state === 'blocked'
+        ? 'blocked'
+        : resolved.state === 'permission'
+          ? 'permission'
+          : 'waiting',
+    updatedAt: new Date(resolved.updatedAt).toISOString()
+  }
+}
+
 export async function collectOrcaAgentState(
   repoPath: string,
-  runner: CommandRunner = defaultRunner
+  runner: CommandRunner = defaultRunner,
+  options?: {
+    activeRepairRows?: readonly LedgerIssueRow[]
+    localLock?: LocalDevLockInfo | null
+    trackedHandoffKeys?: ReadonlySet<string>
+    trackedLocalKeys?: ReadonlySet<string>
+    attentionTracker?: AgentAttentionStabilityTracker
+    nowMs?: number
+    transientDebounceMs?: number
+    skipQuestions?: boolean
+  }
 ): Promise<{
   questions: NeedsYouItem[]
   sessionStates: Map<string, string>
@@ -289,6 +349,11 @@ export async function collectOrcaAgentState(
   const terminalByPaneKey = new Map<string, OrcaTerminalEntry>()
   const handoffAgents: ResolvedOrcaAgent[] = []
   const allAgents: ResolvedOrcaAgent[] = []
+  const nowMs = options?.nowMs ?? Date.now()
+  const tracker = options?.attentionTracker ?? new AgentAttentionStabilityTracker()
+  const debounceMs = options?.transientDebounceMs ?? TRANSIENT_ATTENTION_DEBOUNCE_MS
+  const activeRepairRows = options?.activeRepairRows ?? []
+  const localLock = options?.localLock !== undefined ? options.localLock : readLocalDevLock(repoPath)
 
   const [agentRes, termRes] = await Promise.all([
     runner('orca', ['agent', 'list', '--json'], { timeoutMs: 6_000 }),
@@ -386,49 +451,47 @@ export async function collectOrcaAgentState(
     }
 
     if (
-      resolved.state === 'blocked' ||
-      resolved.state === 'waiting' ||
-      resolved.state === 'permission'
+      !options?.skipQuestions &&
+      (resolved.state === 'blocked' ||
+        resolved.state === 'waiting' ||
+        resolved.state === 'permission')
     ) {
-      let question = resolved.lastAssistantMessage
-      if (!question && resolved.preview) {
-        question = extractTerminalQuestion(resolved.preview)
-      }
-      if (!question && handle) {
-        const terminalText = await readTerminalText(handle, runner)
-        if (terminalText) {
-          question = extractTerminalQuestion(terminalText)
+      const ownership = classifyAutopilotManagedSession({
+        agent: {
+          terminalId: handle,
+          paneKey: resolved.paneKey,
+          orcaSessionId: resolved.orcaSessionId,
+          agent: resolved.agent,
+          title: resolved.title,
+          worktreeId: resolved.worktreeId,
+          worktreePath: resolved.worktreePath,
+          updatedAt: resolved.updatedAt
+        },
+        repoPath,
+        activeRepairRows,
+        localLock,
+        trackedHandoffKeys: options?.trackedHandoffKeys,
+        trackedLocalKeys: options?.trackedLocalKeys
+      })
+      if (ownership) {
+        const sessionKey = handle || resolved.orcaSessionId || resolved.paneKey || ''
+        const stability = tracker.evaluate({
+          sessionKey,
+          state: resolved.state,
+          stateSinceMs: resolved.updatedAt,
+          nowMs,
+          debounceMs
+        })
+        if (stability.stable) {
+          const titleOverride =
+            ownership.kind === 'repair'
+              ? `#${ownership.row.issue_number} ${ownership.row.title}`
+              : ownership.kind === 'local' && ownership.lock
+                ? ownership.lock.title
+                : undefined
+          questions.push(await buildExplicitWaitQuestion({ resolved, titleOverride, runner }))
         }
       }
-      if (!question) {
-        question = pick({
-          es: 'El agente espera tu confirmación. Podés responderle directamente o pulsar «Aprobar y seguir».',
-          en: 'Background agent is waiting for your input. Reply directly or click "Approve & continue".',
-          zh: '后台助手正在等待你的确认或输入，可以直接回复指示，或点击「同意继续」。'
-        })
-      }
-      questions.push({
-        id: `agent-${handle || agent.orcaSessionId || Math.random().toString(36).slice(2)}`,
-        kind: 'agent-question',
-        title:
-          resolved.title ||
-          pick({
-            es: `El agente en ${resolved.workspace} necesita tu confirmación`,
-            en: `Agent in ${resolved.workspace} needs your confirmation`,
-            zh: `${resolved.workspace} 中的助手需要你确认`
-          }),
-        question,
-        terminalId: handle,
-        workspaceId: resolved.worktreeId,
-        agentName: resolved.agent,
-        state:
-          resolved.state === 'blocked'
-            ? 'blocked'
-            : resolved.state === 'permission'
-              ? 'permission'
-              : 'waiting',
-        updatedAt: new Date(resolved.updatedAt).toISOString()
-      })
     }
   }
 
@@ -482,6 +545,8 @@ export async function loadBoardSnapshot(
   options?: {
     dismissedAlertIds?: ReadonlySet<string>
     nowMs?: number
+    attentionTracker?: AgentAttentionStabilityTracker
+    transientDebounceMs?: number
   }
 ): Promise<BoardSnapshot> {
   const now = options?.nowMs ?? Date.now()
@@ -496,7 +561,7 @@ export async function loadBoardSnapshot(
       autopilot ? readLedgerIssues(autopilot.dbPath, runner) : Promise.resolve([]),
       fetchGithubIssuesWithStatus(repoPath, runner),
       fetchGithubPullRequests(repoPath, runner),
-      collectOrcaAgentState(repoPath, runner),
+      collectOrcaAgentState(repoPath, runner, { skipQuestions: true }),
       listInstalledAgents(runner),
       detectAutopilotRunning(autopilot, runner),
       inspectLocalBranchSync(repoPath, runner)
@@ -512,11 +577,26 @@ export async function loadBoardSnapshot(
   const questionsByHandle = new Map<string, Extract<NeedsYouItem, { kind: 'agent-question' }>>()
   const allQuestions: NeedsYouItem[] = []
   const handoffAlerts: Array<Extract<NeedsYouItem, { kind: 'system-alert' }>> = []
-  for (const q of agentState.questions) {
-    allQuestions.push(q)
-    if (q.kind === 'agent-question' && q.terminalId) {
-      questionsByHandle.set(q.terminalId, q)
-    }
+  const attentionTracker = options?.attentionTracker ?? new AgentAttentionStabilityTracker()
+  const transientDebounceMs = options?.transientDebounceMs ?? TRANSIENT_ATTENTION_DEBOUNCE_MS
+  const managedSessionKeys = new Set<string>()
+  const stabilityByKey = new Map<string, { stable: boolean; remainingMs: number }>()
+
+  const evaluateManagedStability = (agent: ResolvedOrcaAgent) => {
+    const key = agent.handle || agent.orcaSessionId || agent.paneKey || ''
+    if (!key) return { stable: true, remainingMs: 0 }
+    managedSessionKeys.add(key)
+    const cached = stabilityByKey.get(key)
+    if (cached) return cached
+    const res = attentionTracker.evaluate({
+      sessionKey: key,
+      state: agent.state,
+      stateSinceMs: agent.updatedAt,
+      nowMs: now,
+      debounceMs: transientDebounceMs
+    })
+    stabilityByKey.set(key, res)
+    return res
   }
 
   const activeHandoffs: InProgressItem[] = []
@@ -595,6 +675,62 @@ export async function loadBoardSnapshot(
         lockPath: diskLocalLock.lockPath,
         lastActivityMs: startedMs
       })
+    }
+  }
+
+  const activeRepairRows = ledgerRows.filter(
+    (r) => r.status === 'running' || r.status === 'claimed' || r.attempt_status === 'running'
+  )
+  const trackedLocalKeys = new Set<string>()
+  const trackedHandoffKeys = new Set<string>()
+  for (const entry of pendingHandoffs.values()) {
+    if (normalizeComparablePath(entry.repoPath) !== normalizeComparablePath(repoPath)) continue
+    const targetSet = entry.sessionKind === 'local' ? trackedLocalKeys : trackedHandoffKeys
+    for (const k of [entry.terminalId, entry.paneKey, entry.orcaSessionId]) {
+      if (k) targetSet.add(k)
+    }
+  }
+
+  for (const agent of agentState.allAgents) {
+    const ownership = classifyAutopilotManagedSession({
+      agent: {
+        terminalId: agent.handle,
+        paneKey: agent.paneKey,
+        orcaSessionId: agent.orcaSessionId,
+        agent: agent.agent,
+        title: agent.title,
+        worktreeId: agent.worktreeId,
+        worktreePath: agent.worktreePath,
+        updatedAt: agent.updatedAt
+      },
+      repoPath,
+      activeRepairRows,
+      localLock: diskLocalLock,
+      trackedHandoffKeys,
+      trackedLocalKeys
+    })
+    if (!ownership) continue
+
+    const stability = evaluateManagedStability(agent)
+    if (
+      (agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'permission') &&
+      stability.stable
+    ) {
+      const titleOverride =
+        ownership.kind === 'repair'
+          ? `#${ownership.row.issue_number} ${ownership.row.title}`
+          : ownership.kind === 'local' && ownership.lock
+            ? ownership.lock.title
+            : undefined
+      const questionItem = await buildExplicitWaitQuestion({
+        resolved: agent,
+        titleOverride,
+        runner
+      })
+      allQuestions.push(questionItem)
+      if (questionItem.terminalId) {
+        questionsByHandle.set(questionItem.terminalId, questionItem)
+      }
     }
   }
 
@@ -739,44 +875,53 @@ export async function loadBoardSnapshot(
         }
 
         if (lockStillExists || outputNeedsAttention) {
-          if (!output && effectiveHandle) {
-            const screenText = await readTerminalText(effectiveHandle, runner)
-            if (screenText) output = screenText
-          }
-          const existingQuestion = questionsByHandle.get(effectiveHandle)
-          if (existingQuestion) {
-            existingQuestion.title = entry.title
-          } else {
-            const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
-              id: `agent-${effectiveHandle}`,
-              kind: 'agent-question',
-              title: entry.title,
-              question: output
-                ? extractTerminalQuestion(output)
-                : pick({
-                    es: 'La sesión local está en pausa con el bloqueo aún activo; revisá la terminal y respondé o continuá.',
-                    en: 'Local session paused before releasing lock; inspect terminal output and reply or continue.',
-                    zh: '本地直改会话已暂停但尚未完成收尾（本地锁未释放），请查看终端输出并回复或继续。'
-                  }),
-              terminalId: effectiveHandle,
-              workspaceId: resolved?.worktreeId || '',
-              agentName: entry.agent,
-              state: 'waiting',
-              updatedAt: new Date(resolved?.updatedAt || now).toISOString()
+          const localStable = resolved ? evaluateManagedStability(resolved).stable : true
+          if (localStable) {
+            if (!output && effectiveHandle) {
+              const screenText = await readTerminalText(effectiveHandle, runner)
+              if (screenText) output = screenText
             }
-            allQuestions.push(questionItem)
-            questionsByHandle.set(effectiveHandle, questionItem)
+            const existingQuestion = questionsByHandle.get(effectiveHandle)
+            if (existingQuestion) {
+              existingQuestion.title = entry.title
+            } else {
+              const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
+                id: `agent-${effectiveHandle}`,
+                kind: 'agent-question',
+                title: entry.title,
+                question: output
+                  ? extractTerminalQuestion(output)
+                  : pick({
+                      es: 'La sesión local está en pausa con el bloqueo aún activo; revisá la terminal y respondé o continuá.',
+                      en: 'Local session paused before releasing lock; inspect terminal output and reply or continue.',
+                      zh: '本地直改会话已暂停但尚未完成收尾（本地锁未释放），请查看终端输出并回复或继续。'
+                    }),
+                terminalId: effectiveHandle,
+                workspaceId: resolved?.worktreeId || '',
+                agentName: entry.agent,
+                state: 'waiting',
+                updatedAt: new Date(resolved?.updatedAt || now).toISOString()
+              }
+              allQuestions.push(questionItem)
+              questionsByHandle.set(effectiveHandle, questionItem)
+            }
           }
           activeHandoffs.push({
             id: `local-${effectiveHandle}`,
             issueNumber: null,
             title: entry.title,
             url: '',
-            statusLabel: pick({
-              es: `Cambio local esperando (${entry.agent})`,
-              en: `Local edit waiting (${entry.agent})`,
-              zh: `本地直改等待确认 (${entry.agent})`
-            }),
+            statusLabel: localStable
+              ? pick({
+                  es: `Cambio local esperando (${entry.agent})`,
+                  en: `Local edit waiting (${entry.agent})`,
+                  zh: `本地直改等待确认 (${entry.agent})`
+                })
+              : pick({
+                  es: `Cambio local (${entry.agent})`,
+                  en: `Local edit (${entry.agent})`,
+                  zh: `本地直改中 (${entry.agent})`
+                }),
             updatedAt: new Date(resolved?.updatedAt || entry.startedMs).toISOString()
           })
           continue
@@ -787,11 +932,23 @@ export async function loadBoardSnapshot(
         continue
       }
 
-      const waitingLocal = state === 'waiting' || state === 'blocked' || state === 'permission'
+      const rawWaitingLocal = state === 'waiting' || state === 'blocked' || state === 'permission'
+      const localWaitStable = resolved ? evaluateManagedStability(resolved).stable : true
+      const waitingLocal = rawWaitingLocal && localWaitStable
       if (waitingLocal) {
         const existingQuestion = questionsByHandle.get(effectiveHandle)
         if (existingQuestion) {
           existingQuestion.title = entry.title
+        } else if (resolved) {
+          const questionItem = await buildExplicitWaitQuestion({
+            resolved,
+            titleOverride: entry.title,
+            runner
+          })
+          allQuestions.push(questionItem)
+          if (questionItem.terminalId) {
+            questionsByHandle.set(questionItem.terminalId, questionItem)
+          }
         }
       }
 
@@ -935,24 +1092,27 @@ export async function loadBoardSnapshot(
         continue
       }
 
-      // Agent finished its turn without creating an Issue -> waiting for user confirmation!
-      const existingQuestion = questionsByHandle.get(effectiveHandle)
-      if (existingQuestion) {
-        existingQuestion.title = entry.title
-      } else {
-        const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
-          id: `agent-${effectiveHandle}`,
-          kind: 'agent-question',
-          title: entry.title,
-          question: extractTerminalQuestion(output),
-          terminalId: effectiveHandle,
-          workspaceId: resolved?.worktreeId || '',
-          agentName: entry.agent,
-          state: 'waiting',
-          updatedAt: new Date(resolved?.updatedAt || now).toISOString()
+      // Agent finished its turn without creating an Issue -> waiting for user confirmation once stable!
+      const handoffDoneStable = resolved ? evaluateManagedStability(resolved).stable : true
+      if (handoffDoneStable) {
+        const existingQuestion = questionsByHandle.get(effectiveHandle)
+        if (existingQuestion) {
+          existingQuestion.title = entry.title
+        } else {
+          const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
+            id: `agent-${effectiveHandle}`,
+            kind: 'agent-question',
+            title: entry.title,
+            question: extractTerminalQuestion(output),
+            terminalId: effectiveHandle,
+            workspaceId: resolved?.worktreeId || '',
+            agentName: entry.agent,
+            state: 'waiting',
+            updatedAt: new Date(resolved?.updatedAt || now).toISOString()
+          }
+          allQuestions.push(questionItem)
+          questionsByHandle.set(effectiveHandle, questionItem)
         }
-        allQuestions.push(questionItem)
-        questionsByHandle.set(effectiveHandle, questionItem)
       }
 
       activeHandoffs.push({
@@ -960,22 +1120,40 @@ export async function loadBoardSnapshot(
         issueNumber: null,
         title: entry.title,
         url: '',
-        statusLabel: pick({
-          es: `Esperando confirmación (${entry.agent})`,
-          en: `Awaiting confirmation (${entry.agent})`,
-          zh: `Skill 等待确认 (${entry.agent})`
-        }),
+        statusLabel: handoffDoneStable
+          ? pick({
+              es: `Esperando confirmación (${entry.agent})`,
+              en: `Awaiting confirmation (${entry.agent})`,
+              zh: `Skill 等待确认 (${entry.agent})`
+            })
+          : pick({
+              es: `Redactando Issue (${entry.agent})`,
+              en: `Drafting Issue (${entry.agent})`,
+              zh: `Skill 整理提单中 (${entry.agent})`
+            }),
         updatedAt: new Date(resolved?.updatedAt || entry.startedMs).toISOString()
       })
       continue
     }
 
-    const waitingConfirmation =
+    const rawWaitingConfirmation =
       state === 'waiting' || state === 'blocked' || state === 'permission'
+    const handoffWaitStable = resolved ? evaluateManagedStability(resolved).stable : true
+    const waitingConfirmation = rawWaitingConfirmation && handoffWaitStable
     if (waitingConfirmation) {
       const existingQuestion = questionsByHandle.get(effectiveHandle)
       if (existingQuestion) {
         existingQuestion.title = entry.title
+      } else if (resolved) {
+        const questionItem = await buildExplicitWaitQuestion({
+          resolved,
+          titleOverride: entry.title,
+          runner
+        })
+        allQuestions.push(questionItem)
+        if (questionItem.terminalId) {
+          questionsByHandle.set(questionItem.terminalId, questionItem)
+        }
       }
     }
 
@@ -1101,7 +1279,8 @@ export async function loadBoardSnapshot(
       }
       if (created) continue
 
-      if (!questionsByHandle.has(effectiveHandle)) {
+      const discoveredDoneStable = evaluateManagedStability(agent).stable
+      if (discoveredDoneStable && !questionsByHandle.has(effectiveHandle)) {
         const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
           id: `agent-${effectiveHandle}`,
           kind: 'agent-question',
@@ -1122,18 +1301,25 @@ export async function loadBoardSnapshot(
         issueNumber: null,
         title: displayTitle,
         url: '',
-        statusLabel: pick({
-          es: `Esperando confirmación (${agent.agent})`,
-          en: `Awaiting confirmation (${agent.agent})`,
-          zh: `Skill 等待确认 (${agent.agent})`
-        }),
+        statusLabel: discoveredDoneStable
+          ? pick({
+              es: `Esperando confirmación (${agent.agent})`,
+              en: `Awaiting confirmation (${agent.agent})`,
+              zh: `Skill 等待确认 (${agent.agent})`
+            })
+          : pick({
+              es: `Redactando Issue (${agent.agent})`,
+              en: `Drafting Issue (${agent.agent})`,
+              zh: `Skill 整理提单中 (${agent.agent})`
+            }),
         updatedAt: new Date(agent.updatedAt).toISOString()
       })
       continue
     }
 
     const waitingConfirmation =
-      agent.state === 'waiting' || agent.state === 'blocked' || agent.state === 'permission'
+      (agent.state === 'waiting' || agent.state === 'blocked' || agent.state === 'permission') &&
+      evaluateManagedStability(agent).stable
     const isStalled =
       !waitingConfirmation && now - agent.updatedAt >= HANDOFF_STALL_TIMEOUT_MS
     if (isStalled && !questionsByHandle.has(effectiveHandle)) {
@@ -1187,18 +1373,23 @@ export async function loadBoardSnapshot(
   }
 
   // Detect Autopilot repair workers that stopped in done/idle asking plain-text questions without a receipt
-  const activeRepairRows = ledgerRows.filter(
-    (r) => r.status === 'running' || r.status === 'claimed' || r.attempt_status === 'running'
-  )
-  const matchActiveRepairRow = (agent: ResolvedOrcaAgent) =>
-    activeRepairRows.find(
-      (r) =>
-        (r.orca_worktree_id && agent.worktreeId && r.orca_worktree_id === agent.worktreeId) ||
-        (r.worktree_path &&
-          agent.worktreePath &&
-          resolve(r.worktree_path) === resolve(agent.worktreePath)) ||
-        agent.title.includes(`#${r.issue_number}`)
-    )
+  const matchActiveRepairRow = (agent: ResolvedOrcaAgent) => {
+    const ownership = classifyAutopilotManagedSession({
+      agent: {
+        terminalId: agent.handle,
+        paneKey: agent.paneKey,
+        orcaSessionId: agent.orcaSessionId,
+        agent: agent.agent,
+        title: agent.title,
+        worktreeId: agent.worktreeId,
+        worktreePath: agent.worktreePath,
+        updatedAt: agent.updatedAt
+      },
+      repoPath,
+      activeRepairRows
+    })
+    return ownership?.kind === 'repair' ? ownership.row : undefined
+  }
 
   if (activeRepairRows.length > 0) {
     for (const agent of agentState.allAgents) {
@@ -1209,6 +1400,7 @@ export async function loadBoardSnapshot(
 
       const matchedRow = matchActiveRepairRow(agent)
       if (!matchedRow) continue
+      if (!evaluateManagedStability(agent).stable) continue
 
       let output = [agent.lastAssistantMessage, agent.preview].filter(Boolean).join('\n')
       if (!hasAutopilotReceipt(output) && agent.handle) {
@@ -1235,7 +1427,8 @@ export async function loadBoardSnapshot(
     }
   }
 
-  // Also discover manually launched local Agent sessions in the primary repoPath
+  // Passively display active manually launched local Agent sessions in the primary repoPath
+  // under `inProgress` only; never enqueue unmanaged manual sessions into `needsYou`.
   const normalizedRepoPath = resolve(repoPath)
   for (const agent of agentState.allAgents) {
     if (!agent.terminalConnected) continue
@@ -1250,6 +1443,7 @@ export async function loadBoardSnapshot(
     if (matchActiveRepairRow(agent)) continue
     if (agent.worktreePath && resolve(agent.worktreePath) !== normalizedRepoPath) continue
     if (now - agent.updatedAt > DISCOVERED_HANDOFF_MAX_AGE_MS) continue
+    if (agent.state === 'done' || agent.state === 'idle') continue
 
     const effectiveHandle = agent.handle
     const displayTitle =
@@ -1260,73 +1454,8 @@ export async function loadBoardSnapshot(
         zh: `本地开发会话 (${agent.agent})`
       })
 
-    if (agent.state === 'done' || agent.state === 'idle') {
-      let output = [agent.lastAssistantMessage, agent.preview].filter(Boolean).join('\n')
-      if (!output && effectiveHandle) {
-        const screenText = await readTerminalText(effectiveHandle, runner)
-        if (screenText) output = screenText
-      }
-      if (!looksLikeLocalAttentionNeeded(output)) continue
-
-      if (!questionsByHandle.has(effectiveHandle)) {
-        const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
-          id: `agent-${effectiveHandle}`,
-          kind: 'agent-question',
-          title: displayTitle,
-          question: extractTerminalQuestion(output),
-          terminalId: effectiveHandle,
-          workspaceId: agent.worktreeId,
-          agentName: agent.agent,
-          state: 'waiting',
-          updatedAt: new Date(agent.updatedAt).toISOString()
-        }
-        allQuestions.push(questionItem)
-        questionsByHandle.set(effectiveHandle, questionItem)
-      }
-
-      activeHandoffs.push({
-        id: `local-${effectiveHandle}`,
-        issueNumber: null,
-        title: displayTitle,
-        url: '',
-        statusLabel: pick({
-          es: `Sesión local requiere atención (${agent.agent})`,
-          en: `Local session needs review (${agent.agent})`,
-          zh: `本地会话需确认 (${agent.agent})`
-        }),
-        updatedAt: new Date(agent.updatedAt).toISOString()
-      })
-      continue
-    }
-
     const waitingLocal =
       agent.state === 'waiting' || agent.state === 'blocked' || agent.state === 'permission'
-    const isStalled =
-      !waitingLocal && now - agent.updatedAt >= HANDOFF_STALL_TIMEOUT_MS
-    if (isStalled && !questionsByHandle.has(effectiveHandle)) {
-      const stallMinutes = Math.floor((now - agent.updatedAt) / 60_000)
-      const tail = extractTerminalQuestion(
-        [agent.lastAssistantMessage, agent.preview].filter(Boolean).join('\n')
-      )
-      const questionItem: Extract<NeedsYouItem, { kind: 'agent-question' }> = {
-        id: `agent-${effectiveHandle}`,
-        kind: 'agent-question',
-        title: displayTitle,
-        question: pick({
-          es: `Sesión local sin salida nueva hace ${stallMinutes} min:\n${tail}`,
-          en: `Local session has had no output for ${stallMinutes}m:\n${tail}`,
-          zh: `本地会话已超过 ${stallMinutes} 分钟无新输出，可能已卡住：\n${tail}`
-        }),
-        terminalId: effectiveHandle,
-        workspaceId: agent.worktreeId,
-        agentName: agent.agent,
-        state: 'waiting',
-        updatedAt: new Date(agent.updatedAt).toISOString()
-      }
-      allQuestions.push(questionItem)
-      questionsByHandle.set(effectiveHandle, questionItem)
-    }
-
     activeHandoffs.push({
       id: `local-${effectiveHandle}`,
       issueNumber: null,
@@ -1338,20 +1467,16 @@ export async function loadBoardSnapshot(
             en: `Local session waiting (${agent.agent})`,
             zh: `本地会话等待确认 (${agent.agent})`
           })
-        : isStalled
-          ? pick({
-              es: `Sesión local demorada (${agent.agent})`,
-              en: `Local session stalled (${agent.agent})`,
-              zh: `本地会话可能卡住 (${agent.agent})`
-            })
-          : pick({
-              es: `Sesión local activa (${agent.agent})`,
-              en: `Local session active (${agent.agent})`,
-              zh: `本地会话中 (${agent.agent})`
-            }),
+        : pick({
+            es: `Sesión local activa (${agent.agent})`,
+            en: `Local session active (${agent.agent})`,
+            zh: `本地会话中 (${agent.agent})`
+          }),
       updatedAt: new Date(agent.updatedAt).toISOString()
     })
   }
+
+  attentionTracker.prune(managedSessionKeys)
 
   const healthAlerts = buildSystemHealthAlerts({
     repository: autopilot?.repository || repository,

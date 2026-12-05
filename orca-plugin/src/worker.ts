@@ -2,15 +2,15 @@ import { basename, join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { pick } from './i18n'
 import {
+  AgentAttentionStabilityTracker,
   buildSystemHealthAlerts,
+  classifyAutopilotManagedSession,
   extractTerminalQuestion,
   fetchGithubIssuesWithStatus,
   findAutopilotConfigForRepo,
   hasAutopilotReceipt,
   hasHandoffCreatedIssue,
   inspectLocalBranchSync,
-  isHandoffSessionTitle,
-  looksLikeLocalAttentionNeeded,
   mergeBoardItems,
   readLedgerIssues,
   readLocalDevLock,
@@ -47,7 +47,9 @@ export default function activate(orca: OrcaWorkerApi) {
   }
   const notifiedIds = new Set<string>()
   const activeBoardTerminals = new Map<string, string>()
+  const attentionTracker = new AgentAttentionStabilityTracker()
   let pollTimer: ReturnType<typeof setInterval> | null = null
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
   async function resolveActiveWorkspace() {
     let workspaceId: string | undefined
@@ -80,10 +82,12 @@ export default function activate(orca: OrcaWorkerApi) {
   async function countNeedsYou(): Promise<{
     projectName: string
     needsYou: NeedsYouItem[]
+    nextDebounceMs: number | null
   } | null> {
     const { repoPath, projectId, workspaces } = await resolveActiveWorkspace()
     if (!repoPath) return null
 
+    const nowMs = Date.now()
     const gitInfo = await resolveGitRepository(repoPath)
     const rootPath = gitInfo.rootPath
     const autopilot = findAutopilotConfigForRepo(rootPath, gitInfo.repository)
@@ -106,38 +110,52 @@ export default function activate(orca: OrcaWorkerApi) {
     const localLock = readLocalDevLock(rootPath)
 
     const agentQuestions: NeedsYouItem[] = []
+    const managedSessionKeys = new Set<string>()
+    let nextDebounceMs: number | null = null
+
     for (const ws of related) {
-      const isPrimaryRepoWs = resolve(ws.path) === rootPath
       try {
         const res = await orca.host.call('agents.list', { workspaceId: ws.id })
         for (const agent of res.agents || []) {
           if (!agent.terminalId) continue
           const agentState = String(agent.state || '')
+          const agentTitle = agent.task?.title || agent.title || ''
+          const ownership = classifyAutopilotManagedSession({
+            agent: {
+              terminalId: agent.terminalId,
+              agent: agent.agent,
+              title: agentTitle,
+              worktreeId: ws.id,
+              worktreePath: ws.path,
+              updatedAt: agent.stateStartedAt
+            },
+            repoPath: rootPath,
+            activeRepairRows,
+            localLock
+          })
+          if (!ownership) continue
+
+          managedSessionKeys.add(agent.terminalId)
+          const stability = attentionTracker.evaluate({
+            sessionKey: agent.terminalId,
+            state: agentState,
+            stateSinceMs: agent.stateStartedAt,
+            nowMs
+          })
+          if (!stability.stable) {
+            if (stability.remainingMs > 0) {
+              nextDebounceMs =
+                nextDebounceMs === null
+                  ? stability.remainingMs
+                  : Math.min(nextDebounceMs, stability.remainingMs)
+            }
+            continue
+          }
+
           const isExplicitWait =
             agentState === 'blocked' || agentState === 'waiting' || agentState === 'permission'
-          const agentTitle = agent.task?.title || agent.title || ''
           const isDoneOrIdle = agentState === 'done' || agentState === 'idle'
-          const isHandoffDone = isDoneOrIdle && isHandoffSessionTitle(agentTitle)
-
-          const matchedRepairRow = isDoneOrIdle
-            ? activeRepairRows.find(
-                (r) =>
-                  (r.orca_worktree_id && r.orca_worktree_id === ws.id) ||
-                  (r.worktree_path && resolve(r.worktree_path) === resolve(ws.path)) ||
-                  agentTitle.includes(`#${r.issue_number}`)
-              )
-            : undefined
-          const isRepairDone = Boolean(matchedRepairRow)
-          const isMatchedLocalLock = Boolean(
-            localLock &&
-              isPrimaryRepoWs &&
-              ((localLock.terminalId && localLock.terminalId === agent.terminalId) ||
-                (!localLock.terminalId && !isHandoffDone && !isRepairDone))
-          )
-          const isLocalDoneCandidate =
-            isDoneOrIdle && isPrimaryRepoWs && !isHandoffDone && !isRepairDone
-
-          if (!isExplicitWait && !isHandoffDone && !isRepairDone && !isLocalDoneCandidate) continue
+          if (!isExplicitWait && !isDoneOrIdle) continue
 
           let output = ''
           try {
@@ -151,43 +169,36 @@ export default function activate(orca: OrcaWorkerApi) {
           }
 
           if (
-            isHandoffDone &&
+            ownership.kind === 'handoff' &&
+            isDoneOrIdle &&
             hasHandoffCreatedIssue({
               output,
               repository: autopilot?.repository || gitInfo.repository,
               githubIssues,
-              agentUpdatedMs: agent.stateStartedAt || Date.now()
+              agentUpdatedMs: agent.stateStartedAt || nowMs
             })
           ) {
             continue
           }
 
-          if (isRepairDone && hasAutopilotReceipt(output)) {
-            continue
-          }
-
-          if (
-            isLocalDoneCandidate &&
-            !isExplicitWait &&
-            !isMatchedLocalLock &&
-            !looksLikeLocalAttentionNeeded(output)
-          ) {
+          if (ownership.kind === 'repair' && isDoneOrIdle && hasAutopilotReceipt(output)) {
             continue
           }
 
           agentQuestions.push({
             id: `agent-${agent.terminalId}`,
             kind: 'agent-question',
-            title: matchedRepairRow
-              ? `#${matchedRepairRow.issue_number} ${matchedRepairRow.title}`
-              : isMatchedLocalLock && localLock
-                ? localLock.title
-                : agentTitle ||
-                    pick({
-                      es: `El agente en ${ws.name} necesita tu confirmación`,
-                      en: `Agent in ${ws.name} needs your confirmation`,
-                      zh: `${ws.name} 中的助手需要你确认`
-                    }),
+            title:
+              ownership.kind === 'repair'
+                ? `#${ownership.row.issue_number} ${ownership.row.title}`
+                : ownership.kind === 'local' && ownership.lock
+                  ? ownership.lock.title
+                  : agentTitle ||
+                      pick({
+                        es: `El agente en ${ws.name} necesita tu confirmación`,
+                        en: `Agent in ${ws.name} needs your confirmation`,
+                        zh: `${ws.name} 中的助手需要你确认`
+                      }),
             question: extractTerminalQuestion(output),
             terminalId: agent.terminalId,
             workspaceId: ws.id,
@@ -198,13 +209,15 @@ export default function activate(orca: OrcaWorkerApi) {
                 : agentState === 'permission'
                   ? 'permission'
                   : 'waiting',
-            updatedAt: new Date(agent.stateStartedAt || Date.now()).toISOString()
+            updatedAt: new Date(agent.stateStartedAt || nowMs).toISOString()
           })
         }
       } catch {
         continue
       }
     }
+
+    attentionTracker.prune(managedSessionKeys)
 
     const systemAlerts = buildSystemHealthAlerts({
       repository: autopilot?.repository || gitInfo.repository,
@@ -227,7 +240,8 @@ export default function activate(orca: OrcaWorkerApi) {
     })
     return {
       projectName: basename(rootPath),
-      needsYou: merged.needsYou
+      needsYou: merged.needsYou,
+      nextDebounceMs
     }
   }
 
@@ -235,6 +249,16 @@ export default function activate(orca: OrcaWorkerApi) {
     try {
       const summary = await countNeedsYou()
       if (!summary) return
+      if (debounceTimer) {
+        clearTimeout(debounceTimer)
+        debounceTimer = null
+      }
+      if (summary.nextDebounceMs !== null) {
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null
+          void refreshStatusBarAndNotify()
+        }, summary.nextDebounceMs + 250)
+      }
       const count = summary.needsYou.length
       await orca.host.call('statusBar.update', {
         id: 'autopilot-status',
@@ -355,5 +379,6 @@ export default function activate(orca: OrcaWorkerApi) {
 
   return () => {
     if (pollTimer) clearInterval(pollTimer)
+    if (debounceTimer) clearTimeout(debounceTimer)
   }
 }
