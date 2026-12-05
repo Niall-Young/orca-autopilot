@@ -26,12 +26,24 @@ export type SavedAttachment = {
   path: string
 }
 
+export type BranchSyncDaemonState = {
+  status: string
+  branch?: string
+  ahead?: number
+  behind?: number
+  attempts?: number
+  maxAttempts?: number
+  summary?: string | null
+  updatedAt?: string | null
+}
+
 export type BranchSyncStatus = {
   branch: string
   ahead: number
   behind: number
   hasConflict: boolean
   dirty: boolean
+  daemonState?: BranchSyncDaemonState | null
 }
 
 export type NeedsYouItem =

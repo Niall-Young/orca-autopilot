@@ -20,6 +20,7 @@ import { getLocale, pick } from './i18n'
 import type {
   AttachmentPayload,
   BoardSnapshot,
+  BranchSyncDaemonState,
   BranchSyncStatus,
   CompletedItem,
   CreateIssueInput,
@@ -106,6 +107,7 @@ export type AutopilotConfigInfo = {
   mergeMethod: 'squash' | 'merge' | 'rebase' | null
   preMergeCommands: string[]
   requireCi: boolean | null
+  autoPushLocalBranch?: boolean | null
   workerMode?: 'standard' | 'lite' | null
   automationId?: string | null
 }
@@ -184,6 +186,7 @@ export function findAutopilotConfigForRepo(
           merge_method?: string
           pre_merge_commands?: string[]
           require_ci?: boolean
+          auto_push_local_branch?: boolean
           worker_mode?: string
         }
         orca?: { default_agent?: string; allowed_agents?: string[]; handoff_agent?: string | null }
@@ -254,6 +257,12 @@ export function findAutopilotConfigForRepo(
             ? raw.policy.pre_merge_commands.map((c) => String(c)).filter(Boolean)
             : [],
           requireCi: typeof raw.policy?.require_ci === 'boolean' ? raw.policy.require_ci : null,
+          autoPushLocalBranch:
+            typeof raw.policy?.auto_push_local_branch === 'boolean'
+              ? raw.policy.auto_push_local_branch
+              : publication !== null
+                ? publication === 'auto-merge'
+                : null,
           workerMode,
           automationId: raw.scheduler?.automation_id?.trim() || null
         }
@@ -850,6 +859,48 @@ export async function readLedgerIssues(
     }
   }
   return []
+}
+
+export async function readBranchSyncDaemonState(
+  dbPath: string,
+  repository: string | null,
+  runner: CommandRunner = defaultRunner
+): Promise<BranchSyncDaemonState | null> {
+  if (!existsSync(dbPath)) return null
+  const query = `SELECT key, value FROM metadata WHERE key LIKE 'branch_sync:%';`
+  let rows: Array<{ key?: string; value?: string }> = []
+  const res = await runner('sqlite3', ['-readonly', '-json', dbPath, query], { timeoutMs: 3_000 })
+  if (res.exitCode === 0 && res.stdout.trim()) {
+    try {
+      const parsed = JSON.parse(res.stdout)
+      if (Array.isArray(parsed)) rows = parsed as Array<{ key?: string; value?: string }>
+    } catch {
+      rows = []
+    }
+  }
+  if (!rows.length) return null
+  const targetKey = repository ? `branch_sync:${repository}` : null
+  const matched =
+    (targetKey
+      ? rows.find((r) => typeof r.key === 'string' && r.key.toLowerCase() === targetKey.toLowerCase())
+      : null) ?? rows[0]
+  if (!matched?.value) return null
+  try {
+    const state = JSON.parse(matched.value) as Record<string, unknown>
+    if (!state || typeof state !== 'object' || typeof state.status !== 'string') return null
+    return {
+      status: state.status,
+      branch: typeof state.branch === 'string' ? state.branch : undefined,
+      ahead: typeof state.ahead === 'number' ? state.ahead : undefined,
+      behind: typeof state.behind === 'number' ? state.behind : undefined,
+      attempts: typeof state.attempts === 'number' ? state.attempts : undefined,
+      maxAttempts: typeof state.max_attempts === 'number' ? state.max_attempts : undefined,
+      summary: typeof state.summary === 'string' ? state.summary : null,
+      updatedAt: typeof state.updated_at === 'string' ? state.updated_at : null
+    }
+  } catch {
+    return null
+  }
 }
 
 export async function resolveGitRepository(
@@ -1714,13 +1765,43 @@ export function buildSystemHealthAlerts(params: {
   const nowIso = new Date(nowMs).toISOString()
   const alerts: Array<Extract<NeedsYouItem, { kind: 'system-alert' }>> = []
 
-  if (params.branchSync && params.branchSync.ahead > 0 && params.branchSync.behind > 0) {
+  const daemonBranchState = params.branchSync?.daemonState ?? null
+  if (daemonBranchState?.status === 'resolving') {
+    // Background daemon is actively resolving local branch divergence; avoid false manual alert.
+  } else if (daemonBranchState?.status === 'push-failed' && params.branchSync) {
     const sync = params.branchSync
+    const detail = daemonBranchState.summary?.trim()
     alerts.push({
       id: 'alert-branch-diverged',
       kind: 'system-alert',
-      severity: sync.hasConflict ? 'error' : 'warning',
-      badge: sync.hasConflict
+      severity: 'error',
+      badge: pick({ es: 'Error de push', en: 'Push failed', zh: '推送受阻' }),
+      title: pick({
+        es: `Falló el push automático de ${sync.branch} (+${sync.ahead} / -${sync.behind})`,
+        en: `Automatic push of ${sync.branch} failed (+${sync.ahead} / -${sync.behind})`,
+        zh: `本地 ${sync.branch} 自动推送失败（领先 ${sync.ahead} / 落后 ${sync.behind}）`
+      }),
+      reason:
+        detail ||
+        pick({
+          es: 'El push en el host fue rechazado. Revisá permisos, protección de rama o autenticación de Git.',
+          en: 'Host git push was rejected. Check branch protection, permissions, or Git authentication.',
+          zh: '宿主机自动推送被拒绝，已停止重试。请检查远端权限、分支保护规则或 Git 鉴权状态。'
+        }),
+      updatedAt: daemonBranchState.updatedAt || nowIso,
+      canDismiss: true,
+      syncBranch: sync
+    })
+  } else if (params.branchSync && params.branchSync.ahead > 0 && params.branchSync.behind > 0) {
+    const sync = params.branchSync
+    const daemonStopped =
+      daemonBranchState?.status === 'needs-human' || daemonBranchState?.status === 'blocked'
+    const daemonDetail = daemonStopped ? daemonBranchState?.summary?.trim() : ''
+    alerts.push({
+      id: 'alert-branch-diverged',
+      kind: 'system-alert',
+      severity: sync.hasConflict || daemonStopped ? 'error' : 'warning',
+      badge: sync.hasConflict || daemonStopped
         ? pick({ es: 'Conflicto de rama', en: 'Branch conflict', zh: '分支冲突' })
         : pick({ es: 'Rama divergente', en: 'Branch diverged', zh: '分支分叉' }),
       title: pick({
@@ -1728,24 +1809,26 @@ export function buildSystemHealthAlerts(params: {
         en: `Local ${sync.branch} diverged from remote (+${sync.ahead} / -${sync.behind})`,
         zh: `本地 ${sync.branch} 与远端分叉（领先 ${sync.ahead} / 落后 ${sync.behind}）`
       }),
-      reason: sync.hasConflict
-        ? pick({
-            es: 'Tus commits locales chocan con cambios remotos nuevos. Pulsá «Auto-fusionar rama» para que el agente resuelva conflictos y sincronice.',
-            en: 'Local unpushed commits conflict with remote changes. Click "Auto-merge branch" to let an Agent resolve conflicts and sync.',
-            zh: '本地未推送提交与远端新合并代码存在冲突，直接推送会被拒绝。点击「一键自动合并」交由 Agent 自动解冲突并同步。'
-          })
-        : sync.dirty
+      reason: daemonDetail
+        ? daemonDetail
+        : sync.hasConflict
           ? pick({
-              es: 'Hay cambios locales sin commitear. Pulsá «Auto-fusionar rama» para que el agente fusione y sincronice sin perder cambios.',
-              en: 'Uncommitted local changes detected. Click "Auto-merge branch" to let an Agent safely merge and sync.',
-              zh: '本地有未提交改动，后台暂未自动同步。点击「一键自动合并」交由 Agent 安全合并并同步。'
+              es: 'Tus commits locales chocan con cambios remotos nuevos. Pulsá «Auto-fusionar rama» para que el agente resuelva conflictos y sincronice.',
+              en: 'Local unpushed commits conflict with remote changes. Click "Auto-merge branch" to let an Agent resolve conflicts and sync.',
+              zh: '本地未推送提交与远端新合并代码存在冲突，直接推送会被拒绝。点击「一键自动合并」交由 Agent 自动解冲突并同步。'
             })
-          : pick({
-              es: 'No hay conflictos de archivos; pulsá «Auto-fusionar rama» para hacer rebase automático.',
-              en: 'No file conflicts detected; click "Auto-merge branch" to rebase automatically.',
-              zh: '本地与远端无文件冲突，点击「一键自动合并」即可自动变基同步。'
-            }),
-      updatedAt: nowIso,
+          : sync.dirty
+            ? pick({
+                es: 'Hay cambios locales sin commitear. Pulsá «Auto-fusionar rama» para que el agente fusione y sincronice sin perder cambios.',
+                en: 'Uncommitted local changes detected. Click "Auto-merge branch" to let an Agent safely merge and sync.',
+                zh: '本地有未提交改动，后台暂未自动同步。点击「一键自动合并」交由 Agent 安全合并并同步。'
+              })
+            : pick({
+                es: 'No hay conflictos de archivos; pulsá «Auto-fusionar rama» para hacer rebase automático.',
+                en: 'No file conflicts detected; click "Auto-merge branch" to rebase automatically.',
+                zh: '本地与远端无文件冲突，点击「一键自动合并」即可自动变基同步。'
+              }),
+      updatedAt: daemonBranchState?.updatedAt || nowIso,
       canDismiss: true,
       syncBranch: sync
     })

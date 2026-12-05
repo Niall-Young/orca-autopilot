@@ -25,6 +25,9 @@ REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 RECEIPT = re.compile(r"(?m)^[ \t]*AUTOPILOT_RESULT: (\{[^\r\n]+\})[ \t]*$")
 RECEIPT_START = re.compile(r"^[ \t]*AUTOPILOT_RESULT: (\{.*)$")
+BRANCH_SYNC_RECEIPT_START = re.compile(r"^[ \t]*AUTOPILOT_BRANCH_SYNC_RESULT: (\{.*)$")
+BRANCH_SYNC_STATES = {"resolved", "needs-human", "failed", "blocked"}
+BRANCH_SYNC_META_PREFIX = "branch_sync:"
 DEPENDENCY_LINE = re.compile(
     r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(?:blocked[\s_-]*by|depends[\s_-]*on|前置依赖|依赖|阻塞于)(?:\*\*)?\s*[:：]\s*(.+)$"
 )
@@ -186,6 +189,10 @@ def load_config(path: Path) -> dict[str, Any]:
     if max_conflict_resolutions < 0:
         raise WatcherError("policy.max_conflict_resolutions must be non-negative")
     policy["max_conflict_resolutions"] = max_conflict_resolutions
+    max_branch_sync_resolutions = int(policy.get("max_branch_sync_resolutions", 2))
+    if max_branch_sync_resolutions < 0:
+        raise WatcherError("policy.max_branch_sync_resolutions must be non-negative")
+    policy["max_branch_sync_resolutions"] = max_branch_sync_resolutions
     worker_mode = str(policy.get("worker_mode", "standard")).strip() or "standard"
     if worker_mode not in WORKER_MODES:
         raise WatcherError("policy.worker_mode must be standard or lite")
@@ -408,6 +415,44 @@ class Ledger:
             "INSERT INTO metadata(key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value),
         )
+
+    def delete_metadata(self, key: str) -> None:
+        self.connection.execute("DELETE FROM metadata WHERE key=?", (key,))
+
+    def branch_sync_state(self, repository: str) -> dict[str, Any] | None:
+        raw = self.metadata(f"{BRANCH_SYNC_META_PREFIX}{repository}")
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def set_branch_sync_state(self, repository: str, state: dict[str, Any]) -> None:
+        self.set_metadata(
+            f"{BRANCH_SYNC_META_PREFIX}{repository}",
+            json.dumps(state, ensure_ascii=False, sort_keys=True),
+        )
+
+    def clear_branch_sync_state(self, repository: str) -> None:
+        self.delete_metadata(f"{BRANCH_SYNC_META_PREFIX}{repository}")
+
+    def all_branch_sync_states(self) -> dict[str, dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT key, value FROM metadata WHERE key LIKE ?",
+            (f"{BRANCH_SYNC_META_PREFIX}%",),
+        ).fetchall()
+        states: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            repo_key = str(row["key"]).removeprefix(BRANCH_SYNC_META_PREFIX)
+            try:
+                parsed = json.loads(str(row["value"]))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                states[repo_key] = parsed
+        return states
 
     def enqueue(self, issue: dict[str, Any]) -> bool:
         depends_on = normalize_depends_on(
@@ -1067,6 +1112,7 @@ class Ledger:
                 "by_status": status_counts,
                 "waiting_on_dependencies": waiting_on_dependencies,
             },
+            "branch_sync": self.all_branch_sync_states(),
             "issues": issues,
         }
 
@@ -2267,7 +2313,9 @@ def merge_github_pr(pr_url: str, method: str) -> None:
 
 
 def _git_operation_in_progress(repo: Path) -> bool:
-    for marker in ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
+    # Note: Git retains REBASE_HEAD after a completed rebase (like ORIG_HEAD);
+    # active rebases are indicated by the rebase-merge or rebase-apply directories.
+    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
         resolved = command(["git", "-C", str(repo), "rev-parse", "--git-path", marker])
         if resolved.returncode != 0:
             continue
@@ -2382,6 +2430,63 @@ def _rev_list_counts(repo: Path, local_ref: str, remote_ref: str) -> tuple[int, 
         return None
 
 
+def _find_subsumed_local_prefix(
+    repo: Path,
+    local_ref: str,
+    remote_ref: str,
+) -> tuple[str | None, bool]:
+    """Identify a contiguous prefix of local-only commits already subsumed by remote_ref.
+
+    Uses read-only ``git merge-tree --write-tree --merge-base=<parent> <remote_ref> <commit>``.
+    A single-parent commit is provably already contained in ``remote_ref`` (for example,
+    after a GitHub squash merge) when replaying its diff onto ``remote_ref`` succeeds
+    cleanly and yields the exact same tree as ``remote_ref^{tree}``.
+    Returns ``(last_subsumed_sha, all_local_commits_subsumed)``.
+    """
+    remote_tree_res = command(["git", "-C", str(repo), "rev-parse", f"{remote_ref}^{{tree}}"])
+    if remote_tree_res.returncode != 0:
+        return None, False
+    remote_tree = remote_tree_res.stdout.strip()
+    if not remote_tree:
+        return None, False
+    rev_list = command([
+        "git", "-C", str(repo), "rev-list", "--reverse", "--first-parent", f"{remote_ref}..{local_ref}",
+    ])
+    if rev_list.returncode != 0:
+        return None, False
+    commits = [line.strip() for line in rev_list.stdout.splitlines() if line.strip()]
+    if not commits:
+        return None, False
+    last_subsumed: str | None = None
+    subsumed_count = 0
+    for commit in commits:
+        parents_res = command(["git", "-C", str(repo), "rev-list", "--parents", "-n", "1", commit])
+        if parents_res.returncode != 0:
+            break
+        parts = parents_res.stdout.strip().split()
+        # Only evaluate single-parent non-merge commits.
+        if len(parts) != 2:
+            break
+        parent = parts[1]
+        mt = command([
+            "git", "-C", str(repo), "merge-tree", "--write-tree",
+            f"--merge-base={parent}", remote_ref, commit,
+        ])
+        if mt.returncode != 0:
+            break
+        result_tree = mt.stdout.splitlines()[0].strip() if mt.stdout.strip() else ""
+        if result_tree != remote_tree:
+            break
+        last_subsumed = commit
+        subsumed_count += 1
+    return last_subsumed, subsumed_count == len(commits)
+
+
+def _rev_sha(repo: Path, ref: str) -> str | None:
+    res = command(["git", "-C", str(repo), "rev-parse", ref])
+    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+
+
 def sync_local_base_branch(
     repo: Path,
     base_branch: str | None = None,
@@ -2391,7 +2496,8 @@ def sync_local_base_branch(
 ) -> dict[str, Any]:
     """Deterministically sync local base_branch with origin/<base_branch>.
 
-    Fast-forwards when local is strictly behind, automatically rebases diverged
+    Fast-forwards when local is strictly behind, automatically skips
+    squash-subsumed local commit prefixes or rebases conflict-free diverged
     local commits when the working tree is clean and a read-only merge-tree
     preflight proves there are zero conflicts, and (when ``auto_push=True``)
     fast-forward pushes clean local commits ahead of ``origin/<base_branch>``.
@@ -2424,6 +2530,8 @@ def sync_local_base_branch(
     if counts is None:
         return {"status": "skipped", "branch": branch, "reason": "failed to compare local and remote refs"}
     ahead, behind = counts
+    local_sha = _rev_sha(repo, local_ref)
+    remote_sha = _rev_sha(repo, remote_ref)
     current_result = command(["git", "-C", str(repo), "branch", "--show-current"])
     current_branch = current_result.stdout.strip() if current_result.returncode == 0 else ""
     if behind == 0:
@@ -2460,6 +2568,8 @@ def sync_local_base_branch(
             if refreshed is None:
                 return {"status": "skipped", "branch": branch, "reason": "failed to compare local and remote refs"}
             ahead, behind = refreshed
+            local_sha = _rev_sha(repo, local_ref)
+            remote_sha = _rev_sha(repo, remote_ref)
             if behind == 0 and ahead == 0:
                 return {"status": "up-to-date", "branch": branch, "ahead": 0, "behind": 0}
         if behind == 0 and ahead > 0:
@@ -2471,6 +2581,8 @@ def sync_local_base_branch(
                 "branch": branch,
                 "ahead": ahead,
                 "behind": 0,
+                "local_sha": local_sha,
+                "remote_sha": remote_sha,
                 "reason": pushed.stderr.strip() or pushed.stdout.strip() or f"git push origin {branch} failed",
             }
     if ahead > 0:
@@ -2481,6 +2593,8 @@ def sync_local_base_branch(
                 "ahead": ahead,
                 "behind": behind,
                 "conflict": False,
+                "local_sha": local_sha,
+                "remote_sha": remote_sha,
                 "reason": f"local {branch} has {ahead} unpushed commit(s) and is {behind} behind origin/{branch} while {current_branch or 'detached HEAD'} is checked out",
             }
         dirty = command(["git", "-C", str(repo), "status", "--porcelain"])
@@ -2492,20 +2606,8 @@ def sync_local_base_branch(
                 "behind": behind,
                 "reason": "working tree has uncommitted changes or an in-progress git operation",
             }
-        preflight = command(["git", "-C", str(repo), "merge-tree", "--write-tree", "HEAD", remote_ref])
-        if preflight.returncode != 0:
-            conflict_files = _extract_merge_tree_conflicts(f"{preflight.stdout}\n{preflight.stderr}")
-            return {
-                "status": "diverged",
-                "branch": branch,
-                "ahead": ahead,
-                "behind": behind,
-                "conflict": True,
-                "conflict_files": conflict_files,
-                "reason": f"local {branch} has {ahead} unpushed commit(s) that conflict with origin/{branch}",
-            }
-        rebased = command(["git", "-C", str(repo), "rebase", remote_ref])
-        if rebased.returncode == 0:
+
+        def _finish_rebased(rebase_mode: str) -> dict[str, Any]:
             if auto_push:
                 post_counts = _rev_list_counts(repo, local_ref, remote_ref)
                 if post_counts is not None and post_counts[0] > 0 and post_counts[1] == 0:
@@ -2521,9 +2623,11 @@ def sync_local_base_branch(
                     return {
                         "status": "synced",
                         "branch": branch,
-                        "ahead": ahead,
-                        "behind": behind,
-                        "mode": "auto-rebase",
+                        "ahead": post_counts[0],
+                        "behind": 0,
+                        "local_sha": _rev_sha(repo, local_ref),
+                        "remote_sha": remote_sha,
+                        "mode": rebase_mode,
                         "push_failed": (
                             pushed.stderr.strip() or pushed.stdout.strip() or f"git push origin {branch} failed"
                         ),
@@ -2533,8 +2637,49 @@ def sync_local_base_branch(
                 "branch": branch,
                 "ahead": ahead,
                 "behind": behind,
-                "mode": "auto-rebase",
+                "mode": rebase_mode,
             }
+
+        last_subsumed, all_subsumed = _find_subsumed_local_prefix(repo, local_ref, remote_ref)
+        if all_subsumed and last_subsumed is not None:
+            rebased = command(["git", "-C", str(repo), "rebase", "--onto", remote_ref, "HEAD"])
+            if rebased.returncode == 0:
+                return {
+                    "status": "synced",
+                    "branch": branch,
+                    "ahead": ahead,
+                    "behind": behind,
+                    "mode": "squash-skip",
+                }
+            command(["git", "-C", str(repo), "rebase", "--abort"])
+        elif last_subsumed is not None:
+            subsumed_preflight = command([
+                "git", "-C", str(repo), "merge-tree", "--write-tree",
+                f"--merge-base={last_subsumed}", remote_ref, "HEAD",
+            ])
+            if subsumed_preflight.returncode == 0:
+                rebased = command(["git", "-C", str(repo), "rebase", "--onto", remote_ref, last_subsumed])
+                if rebased.returncode == 0:
+                    return _finish_rebased("auto-rebase-onto")
+                command(["git", "-C", str(repo), "rebase", "--abort"])
+
+        preflight = command(["git", "-C", str(repo), "merge-tree", "--write-tree", "HEAD", remote_ref])
+        if preflight.returncode != 0:
+            conflict_files = _extract_merge_tree_conflicts(f"{preflight.stdout}\n{preflight.stderr}")
+            return {
+                "status": "diverged",
+                "branch": branch,
+                "ahead": ahead,
+                "behind": behind,
+                "conflict": True,
+                "conflict_files": conflict_files,
+                "local_sha": local_sha,
+                "remote_sha": remote_sha,
+                "reason": f"local {branch} has {ahead} unpushed commit(s) that conflict with origin/{branch}",
+            }
+        rebased = command(["git", "-C", str(repo), "rebase", remote_ref])
+        if rebased.returncode == 0:
+            return _finish_rebased("auto-rebase")
         command(["git", "-C", str(repo), "rebase", "--abort"])
         return {
             "status": "diverged",
@@ -2542,6 +2687,8 @@ def sync_local_base_branch(
             "ahead": ahead,
             "behind": behind,
             "conflict": True,
+            "local_sha": local_sha,
+            "remote_sha": remote_sha,
             "reason": rebased.stderr.strip() or rebased.stdout.strip() or "auto-rebase aborted due to conflict",
         }
     if current_branch == branch:
@@ -2573,10 +2720,632 @@ def sync_local_base_branch(
     }
 
 
+def _valid_branch_sync_receipt_dict(payload: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    if (isinstance(value, dict)
+            and value.get("status") in BRANCH_SYNC_STATES
+            and isinstance(value.get("summary"), str)):
+        return value
+    return None
+
+
+def parse_branch_sync_receipt(output: str) -> dict[str, Any] | None:
+    cleaned = strip_ansi(output)
+    lines = cleaned.splitlines()
+    parsed: list[dict[str, Any]] = []
+    for idx, raw_line in enumerate(lines):
+        match = BRANCH_SYNC_RECEIPT_START.match(raw_line)
+        if not match:
+            continue
+        first_chunk = match.group(1).rstrip()
+        direct = _valid_branch_sync_receipt_dict(first_chunk)
+        if direct is not None:
+            parsed.append(direct)
+            continue
+        parts = [first_chunk]
+        for cont in lines[idx + 1:idx + 31]:
+            stripped = cont.strip()
+            if not stripped or "AUTOPILOT_BRANCH_SYNC_RESULT" in stripped:
+                break
+            parts.append(stripped)
+            for joiner in ("", " "):
+                candidate = _valid_branch_sync_receipt_dict(joiner.join(parts))
+                if candidate is not None:
+                    parsed.append(candidate)
+                    break
+            else:
+                continue
+            break
+    if parsed:
+        return parsed[-1]
+    return None
+
+
+def branch_sync_prompt(
+    repository: dict[str, Any],
+    branch: str,
+    local_sha: str,
+    remote_sha: str,
+    ahead: int,
+    behind: int,
+    conflict_files: list[str],
+    attempt: int,
+    max_attempts: int,
+    pre_merge_commands: list[str],
+) -> str:
+    files_note = (
+        f"Conflicting files detected by merge-tree: {', '.join(conflict_files)}."
+        if conflict_files else "Conflicting files detected during rebase preflight."
+    )
+    verify_note = (
+        f"Run these verification commands before finishing: {'; '.join(pre_merge_commands)}."
+        if pre_merge_commands else "Run the repository's relevant automated test suite before finishing."
+    )
+    return (
+        f"You are resolving a local base branch divergence for `{repository['repository']}` "
+        f"(branch `{branch}`, attempt {attempt}/{max_attempts}). "
+        f"Local `{branch}` ({local_sha[:12]}) is {ahead} commit(s) ahead and {behind} commit(s) behind "
+        f"`refs/remotes/origin/{branch}` ({remote_sha[:12]}). {files_note} "
+        "You are running inside an isolated Orca child worktree branched from the local base branch. "
+        "CRITICAL NETWORK RULE: Do NOT run `git fetch` or `git push` — your sandbox may have no GitHub "
+        "network access. Only resolve conflicts locally, verify tests, and leave a clean commit history; "
+        f"the host Autopilot daemon will atomically update local `{branch}`, re-fetch, and run "
+        f"`git push origin {branch}` automatically after you finish. "
+        "Steps:\n"
+        f"1. Inspect `git log --left-right --oneline HEAD...refs/remotes/origin/{branch}`.\n"
+        f"2. Rebase onto `refs/remotes/origin/{branch}` (`git rebase refs/remotes/origin/{branch}`, or "
+        f"`git rebase --onto refs/remotes/origin/{branch} <subsumed-commit>` when local commits were "
+        "already squash-merged into remote), preserving all valid local and remote changes. Never drop "
+        "unmerged local work, never force-push, and never leave a rebase/merge in progress.\n"
+        f"3. Ensure `git merge-base --is-ancestor {remote_sha} HEAD` succeeds and `git status --short` is clean.\n"
+        f"4. {verify_note}\n"
+        "5. Output exactly one single-line receipt using the literal prefix `AUTOPILOT_BRANCH_SYNC_RESULT: `:\n"
+        f'AUTOPILOT_BRANCH_SYNC_RESULT: {{"status":"resolved","branch":"{branch}","base_sha":"{remote_sha}",'
+        '"head_sha":"<resolved HEAD SHA>","summary":"<concise summary>"}}\n'
+        'If a semantic conflict requires human judgment or tests cannot pass, abort any in-progress rebase/merge '
+        'and output `status":"needs-human"` with the reason. Then send the Orca `worker_done` required by the dispatch.'
+    )
+
+
+def _apply_verified_branch_sync(
+    repo: Path,
+    branch: str,
+    expected_local_sha: str,
+    expected_remote_sha: str,
+    candidate_sha: str,
+) -> str | None:
+    """Atomically apply a verified candidate commit onto local base branch without git reset --hard."""
+    if active_local_dev_lock(repo) is not None:
+        return "active local direct-dev session"
+    dirty = command(["git", "-C", str(repo), "status", "--porcelain"])
+    if dirty.returncode != 0 or dirty.stdout.strip() or _git_operation_in_progress(repo):
+        return "working tree has uncommitted changes or an in-progress git operation"
+    local_ref = f"refs/heads/{branch}"
+    actual_local = _rev_sha(repo, local_ref)
+    if actual_local != expected_local_sha:
+        return f"local {branch} moved during resolution ({actual_local} != {expected_local_sha})"
+    ancestor = command(["git", "-C", str(repo), "merge-base", "--is-ancestor", expected_remote_sha, candidate_sha])
+    if ancestor.returncode != 0:
+        return f"resolved commit {candidate_sha[:12]} does not descend from origin/{branch} ({expected_remote_sha[:12]})"
+    current_res = command(["git", "-C", str(repo), "branch", "--show-current"])
+    current_branch = current_res.stdout.strip() if current_res.returncode == 0 else ""
+    if current_branch == branch:
+        rt = command(["git", "-C", str(repo), "read-tree", "-m", "-u", "HEAD", candidate_sha])
+        if rt.returncode != 0:
+            return rt.stderr.strip() or rt.stdout.strip() or "git read-tree failed to update working tree safely"
+        updated = command(["git", "-C", str(repo), "update-ref", local_ref, candidate_sha, expected_local_sha])
+        if updated.returncode != 0:
+            command(["git", "-C", str(repo), "read-tree", "-m", "-u", candidate_sha, "HEAD"])
+            return updated.stderr.strip() or updated.stdout.strip() or f"atomic update-ref failed for {branch}"
+        return None
+    updated = command(["git", "-C", str(repo), "update-ref", local_ref, candidate_sha, expected_local_sha])
+    if updated.returncode != 0:
+        return updated.stderr.strip() or updated.stdout.strip() or f"atomic update-ref failed for {branch}"
+    return None
+
+
+def _cleanup_branch_sync_worktree(
+    config: dict[str, Any],
+    repo_path: Path,
+    state: dict[str, Any],
+) -> None:
+    worktree_id = state.get("orca_worktree_id")
+    worktree_path = state.get("worktree_path")
+    worktree_branch = state.get("worktree_branch")
+    if isinstance(worktree_id, str) and worktree_id:
+        try:
+            orca_call(config, "worktree", "rm", "--worktree", f"id:{worktree_id}", "--force")
+        except WatcherError:
+            pass
+    if isinstance(worktree_path, str) and worktree_path:
+        wt = Path(worktree_path)
+        if wt.exists() and wt.resolve() != repo_path.resolve():
+            command(["git", "-C", str(repo_path), "worktree", "remove", "--force", str(wt)])
+    if isinstance(worktree_branch, str) and worktree_branch and worktree_branch != state.get("branch"):
+        command(["git", "-C", str(repo_path), "branch", "-D", worktree_branch])
+
+
+def dispatch_branch_sync_worker(
+    config: dict[str, Any],
+    ledger: Ledger,
+    run_id: str,
+    repository: dict[str, Any],
+    sync_result: dict[str, Any],
+    *,
+    at: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Dispatch a bounded isolated Orca worker to resolve a conflicted local base branch divergence."""
+    current = at or now()
+    policy = config.get("policy", {})
+    max_resolutions = int(policy.get("max_branch_sync_resolutions", 2))
+    repo_name = str(repository["repository"])
+    repo_path = Path(repository["repo_path"])
+    branch = str(sync_result.get("branch") or _resolve_local_base_branch(repo_path, None) or "main")
+    local_sha = str(sync_result.get("local_sha") or _rev_sha(repo_path, f"refs/heads/{branch}") or "")
+    remote_sha = str(sync_result.get("remote_sha") or _rev_sha(repo_path, f"refs/remotes/origin/{branch}") or "")
+    ahead = int(sync_result.get("ahead") or 0)
+    behind = int(sync_result.get("behind") or 0)
+    conflict_files = list(sync_result.get("conflict_files") or [])
+    divergence_key = f"{local_sha}:{remote_sha}"
+
+    existing = ledger.branch_sync_state(repo_name)
+    if existing and existing.get("status") == "resolving":
+        return existing
+
+    same_divergence = bool(existing and existing.get("divergence_key") == divergence_key)
+    if same_divergence and existing and existing.get("status") in {"needs-human", "blocked", "push-failed"}:
+        return existing
+
+    prior_attempts = int(existing.get("attempts", 0)) if same_divergence and existing else 0
+    if max_resolutions <= 0:
+        blocked_state = {
+            "repository": repo_name,
+            "repo_path": str(repo_path),
+            "branch": branch,
+            "status": "needs-human",
+            "divergence_key": divergence_key,
+            "local_sha": local_sha,
+            "remote_sha": remote_sha,
+            "ahead": ahead,
+            "behind": behind,
+            "conflict_files": conflict_files,
+            "attempts": prior_attempts,
+            "max_attempts": 0,
+            "updated_at": iso(current),
+            "summary": (
+                f"local {branch} diverged with conflicts against origin/{branch} "
+                "and automatic branch divergence resolution is disabled (max_branch_sync_resolutions=0)"
+            ),
+        }
+        ledger.set_branch_sync_state(repo_name, blocked_state)
+        return blocked_state
+
+    if prior_attempts >= max_resolutions:
+        exhausted_state = {
+            "repository": repo_name,
+            "repo_path": str(repo_path),
+            "branch": branch,
+            "status": "needs-human",
+            "divergence_key": divergence_key,
+            "local_sha": local_sha,
+            "remote_sha": remote_sha,
+            "ahead": ahead,
+            "behind": behind,
+            "conflict_files": conflict_files,
+            "attempts": prior_attempts,
+            "max_attempts": max_resolutions,
+            "updated_at": iso(current),
+            "summary": (
+                f"local {branch} divergence still unresolved after {prior_attempts}/{max_resolutions} "
+                "automatic resolution attempt(s); manual resolution required"
+            ),
+        }
+        ledger.set_branch_sync_state(repo_name, exhausted_state)
+        return exhausted_state
+
+    attempt_num = prior_attempts + 1
+    agent = config["orca"]["default_agent"]
+    pre_merge_commands = list(policy.get("pre_merge_commands", []))
+    spec = branch_sync_prompt(
+        repository, branch, local_sha, remote_sha, ahead, behind,
+        conflict_files, attempt_num, max_resolutions, pre_merge_commands,
+    )
+    try:
+        task_resp = orca_call(
+            config, "orchestration", "task-create", "--run", run_id,
+            "--task-title", f"Sync {branch} divergence ({attempt_num}/{max_resolutions})",
+            "--display-name", f"Sync {branch} divergence ({attempt_num}/{max_resolutions})",
+            "--spec", spec,
+        )
+        task_id = nested_value(task_resp, ("result", "task", "id"), ("result", "taskId"), ("result", "id"))
+        if not isinstance(task_id, str) or not task_id:
+            raise WatcherError("Orca did not return a Task ID for branch sync worker")
+        response = orca_call(
+            config, "orchestration", "worker-start", "--run", run_id, "--task", task_id,
+            "--worktree", "new-child", "--repo", f"path:{repo_path}",
+            "--base-branch", branch,
+            "--name", f"branch-sync-{branch}-{attempt_num}",
+            "--display-name", f"Sync {branch} divergence ({attempt_num}/{max_resolutions})",
+            "--comment", f"Resolving local {branch} divergence ({agent})",
+            "--agent", agent, "--setup", config["orca"]["setup"],
+            "--timeout-ms", "60000",
+        )
+        dispatch_id = nested_value(
+            response, ("result", "dispatch", "id"), ("result", "dispatchId"), ("result", "worker", "dispatchId"),
+        )
+        if not isinstance(dispatch_id, str) or not dispatch_id:
+            raise OrcaEvidenceError("Orca branch sync worker receipt omitted its Dispatch identity")
+        worktree = resolve_worker_worktree(config, response)
+        if not isinstance(worktree, dict):
+            raise OrcaEvidenceError("Orca branch sync worker receipt omitted its worktree identity")
+        worktree_id = worktree.get("id") or worktree.get("worktreeId")
+        worktree_path = worktree.get("path") or worktree.get("worktreePath")
+        worktree_branch = str(worktree.get("branch", "")).removeprefix("refs/heads/")
+        if not all(isinstance(v, str) and v for v in (worktree_id, worktree_path, worktree_branch)):
+            raise OrcaEvidenceError("Orca branch sync worker receipt omitted worktree path or branch")
+    except WatcherError as exc:
+        failed_state = {
+            "repository": repo_name,
+            "repo_path": str(repo_path),
+            "branch": branch,
+            "status": "needs-human" if attempt_num >= max_resolutions else "failed",
+            "divergence_key": divergence_key,
+            "local_sha": local_sha,
+            "remote_sha": remote_sha,
+            "ahead": ahead,
+            "behind": behind,
+            "conflict_files": conflict_files,
+            "attempts": attempt_num,
+            "max_attempts": max_resolutions,
+            "updated_at": iso(current),
+            "summary": f"failed to dispatch branch divergence resolver ({attempt_num}/{max_resolutions}): {exc}",
+        }
+        ledger.set_branch_sync_state(repo_name, failed_state)
+        return failed_state
+
+    resolving_state = {
+        "repository": repo_name,
+        "repo_path": str(repo_path),
+        "branch": branch,
+        "status": "resolving",
+        "divergence_key": divergence_key,
+        "local_sha": local_sha,
+        "remote_sha": remote_sha,
+        "ahead": ahead,
+        "behind": behind,
+        "conflict_files": conflict_files,
+        "attempts": attempt_num,
+        "max_attempts": max_resolutions,
+        "agent_id": agent,
+        "orca_task_id": task_id,
+        "orca_dispatch_id": dispatch_id,
+        "orca_worktree_id": worktree_id,
+        "worktree_path": worktree_path,
+        "worktree_branch": worktree_branch,
+        "started_at": iso(current),
+        "last_heartbeat": iso(current),
+        "output_digest": None,
+        "updated_at": iso(current),
+        "summary": (
+            f"Automatically resolving local {branch} divergence with {agent} "
+            f"(attempt {attempt_num}/{max_resolutions})"
+        ),
+    }
+    ledger.set_branch_sync_state(repo_name, resolving_state)
+    return resolving_state
+
+
+def reconcile_branch_sync_workers(
+    config: dict[str, Any],
+    ledger: Ledger,
+    at: dt.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Reconcile active branch-divergence resolution workers and perform host-side push handoff."""
+    current = at or now()
+    policy = config.get("policy", {})
+    publication = policy.get("publication", "auto-merge")
+    auto_push_local_branch = bool(
+        policy.get("auto_push_local_branch", publication == "auto-merge")
+    )
+    pre_merge_commands = list(policy.get("pre_merge_commands", []))
+    worker_timeout = int(config.get("worker_timeout_seconds", 2700))
+    heartbeat_timeout = int(config.get("heartbeat_timeout_seconds", 900))
+    results: list[dict[str, Any]] = []
+
+    for repo_name, state in ledger.all_branch_sync_states().items():
+        if state.get("status") != "resolving":
+            continue
+        dispatch_id = state.get("orca_dispatch_id")
+        if not isinstance(dispatch_id, str) or not dispatch_id:
+            continue
+        try:
+            show = orca_call(config, "orchestration", "worker-show", "--dispatch", dispatch_id)
+        except WatcherError:
+            continue
+        wstate = worker_state(show)
+        repo_path = Path(str(state["repo_path"]))
+        branch = str(state["branch"])
+        local_sha = str(state["local_sha"])
+        remote_sha = str(state["remote_sha"])
+        attempts = int(state.get("attempts", 1))
+        max_attempts = int(state.get("max_attempts", policy.get("max_branch_sync_resolutions", 2)))
+
+        if wstate == "running":
+            last_hb_str = state.get("last_heartbeat") or state.get("started_at")
+            try:
+                probe = orca_call(
+                    config, "orchestration", "worker-read", "--dispatch", dispatch_id,
+                    "--source", "auto", "--limit", "50",
+                )
+                probe_text = string_content(probe)
+                if probe_text:
+                    digest = hashlib.sha256(probe_text.encode("utf-8")).hexdigest()
+                    if digest != state.get("output_digest") or not state.get("last_heartbeat"):
+                        state = {**state, "last_heartbeat": iso(current), "output_digest": digest,
+                                 "updated_at": iso(current)}
+                        ledger.set_branch_sync_state(repo_name, state)
+                        last_hb_str = iso(current)
+            except WatcherError:
+                pass
+            started_str = state.get("started_at")
+            elapsed = (current - parse_time(started_str)).total_seconds() if started_str else 0.0
+            silent = (current - parse_time(last_hb_str)).total_seconds() if last_hb_str else elapsed
+            timeout_reason: str | None = None
+            if worker_timeout > 0 and elapsed > worker_timeout:
+                timeout_reason = f"branch sync worker exceeded timeout of {worker_timeout}s"
+            elif heartbeat_timeout > 0 and silent > heartbeat_timeout:
+                timeout_reason = f"branch sync worker stalled for {int(silent)}s without output"
+            if timeout_reason is None:
+                continue
+            try:
+                orca_call(config, "orchestration", "worker-stop", "--dispatch", dispatch_id)
+                orca_call(config, "orchestration", "worker-release", "--dispatch", dispatch_id)
+            except WatcherError:
+                pass
+            _cleanup_branch_sync_worktree(config, repo_path, state)
+            next_status = "needs-human" if attempts >= max_attempts else "failed"
+            updated_state = {
+                **state,
+                "status": next_status,
+                "updated_at": iso(current),
+                "summary": f"{timeout_reason} (attempt {attempts}/{max_attempts})",
+            }
+            ledger.set_branch_sync_state(repo_name, updated_state)
+            results.append(updated_state)
+            continue
+
+        receipt_output = ""
+        try:
+            read_resp = orca_call(
+                config, "orchestration", "worker-read", "--dispatch", dispatch_id,
+                "--source", "auto", "--limit", "400",
+            )
+            receipt_output = string_content(read_resp)
+        except WatcherError:
+            pass
+        receipt = parse_branch_sync_receipt(receipt_output) if receipt_output else None
+        try:
+            orca_call(config, "orchestration", "worker-release", "--dispatch", dispatch_id)
+        except WatcherError:
+            pass
+
+        worktree_path_raw = state.get("worktree_path")
+        worktree_path = Path(str(worktree_path_raw)) if isinstance(worktree_path_raw, str) and worktree_path_raw else None
+
+        if receipt is not None and receipt.get("status") in {"needs-human", "blocked"}:
+            _cleanup_branch_sync_worktree(config, repo_path, state)
+            final_state = {
+                **state,
+                "status": "needs-human",
+                "updated_at": iso(current),
+                "summary": str(receipt.get("summary") or f"branch sync worker requested human review ({branch})"),
+            }
+            ledger.set_branch_sync_state(repo_name, final_state)
+            results.append(final_state)
+            continue
+
+        failure_reason: str | None = None
+        candidate_sha: str | None = None
+        if wstate not in {"completed", "succeeded", "done"} and (receipt is None or receipt.get("status") != "resolved"):
+            failure_reason = f"branch sync worker exited with state {wstate}"
+        elif worktree_path is None or not worktree_path.is_dir():
+            failure_reason = "branch sync worktree path is missing"
+        else:
+            wt_dirty = command(["git", "-C", str(worktree_path), "status", "--porcelain"])
+            if wt_dirty.returncode != 0 or wt_dirty.stdout.strip() or _git_operation_in_progress(worktree_path):
+                failure_reason = "branch sync worktree is dirty or has an in-progress git operation"
+            else:
+                candidate_sha = _rev_sha(worktree_path, "HEAD")
+                if not candidate_sha:
+                    failure_reason = "failed to resolve candidate HEAD in branch sync worktree"
+                else:
+                    is_anc = command([
+                        "git", "-C", str(worktree_path), "merge-base", "--is-ancestor", remote_sha, candidate_sha,
+                    ])
+                    if is_anc.returncode != 0:
+                        failure_reason = (
+                            f"resolved commit {candidate_sha[:12]} does not include origin/{branch} ({remote_sha[:12]})"
+                        )
+                    elif pre_merge_commands:
+                        failure_reason = run_pre_merge_commands(worktree_path, pre_merge_commands)
+
+        if failure_reason is None and candidate_sha is not None:
+            apply_err = _apply_verified_branch_sync(repo_path, branch, local_sha, remote_sha, candidate_sha)
+            if apply_err is not None:
+                failure_reason = apply_err
+
+        _cleanup_branch_sync_worktree(config, repo_path, state)
+
+        if failure_reason is not None:
+            next_status = "needs-human" if attempts >= max_attempts else "failed"
+            failed_state = {
+                **state,
+                "status": next_status,
+                "updated_at": iso(current),
+                "summary": f"branch divergence resolution failed ({attempts}/{max_attempts}): {failure_reason}",
+            }
+            ledger.set_branch_sync_state(repo_name, failed_state)
+            results.append(failed_state)
+            continue
+
+        # Host-side re-fetch and push handoff (zero sandbox network required).
+        post_sync = sync_local_base_branch(repo_path, branch, fetch=True, auto_push=auto_push_local_branch)
+        post_status = post_sync.get("status")
+        if post_status in {"synced", "up-to-date"} and not post_sync.get("push_failed"):
+            synced_state = {
+                "repository": repo_name,
+                "repo_path": str(repo_path),
+                "branch": branch,
+                "status": "synced",
+                "divergence_key": f"{candidate_sha}:{_rev_sha(repo_path, f'refs/remotes/origin/{branch}') or remote_sha}",
+                "local_sha": candidate_sha,
+                "remote_sha": _rev_sha(repo_path, f"refs/remotes/origin/{branch}") or remote_sha,
+                "ahead": 0 if post_sync.get("mode") in {"auto-push", "auto-rebase-push", "squash-skip"} else int(post_sync.get("ahead") or 0),
+                "behind": 0,
+                "attempts": attempts,
+                "max_attempts": max_attempts,
+                "updated_at": iso(current),
+                "summary": (
+                    f"Resolved {branch} divergence and synced with origin/{branch} "
+                    f"({post_sync.get('mode') or post_status})"
+                ),
+            }
+            ledger.set_branch_sync_state(repo_name, synced_state)
+            results.append(synced_state)
+            continue
+
+        if post_status == "push-failed" or post_sync.get("push_failed"):
+            push_err = str(post_sync.get("push_failed") or post_sync.get("reason") or f"git push origin {branch} failed")
+            cur_local = _rev_sha(repo_path, f"refs/heads/{branch}") or candidate_sha or ""
+            cur_remote = _rev_sha(repo_path, f"refs/remotes/origin/{branch}") or remote_sha
+            push_failed_state = {
+                "repository": repo_name,
+                "repo_path": str(repo_path),
+                "branch": branch,
+                "status": "push-failed",
+                "divergence_key": f"{cur_local}:{cur_remote}",
+                "local_sha": cur_local,
+                "remote_sha": cur_remote,
+                "ahead": int(post_sync.get("ahead") or 0),
+                "behind": int(post_sync.get("behind") or 0),
+                "attempts": attempts,
+                "max_attempts": max_attempts,
+                "updated_at": iso(current),
+                "summary": f"local {branch} rebased cleanly, but host push failed: {push_err}",
+            }
+            ledger.set_branch_sync_state(repo_name, push_failed_state)
+            results.append(push_failed_state)
+            continue
+
+        # Local dev lock, dirty, or remote moved again -> record and let next tick continue safely.
+        cur_local = _rev_sha(repo_path, f"refs/heads/{branch}") or candidate_sha or ""
+        cur_remote = _rev_sha(repo_path, f"refs/remotes/origin/{branch}") or remote_sha
+        deferred_state = {
+            "repository": repo_name,
+            "repo_path": str(repo_path),
+            "branch": branch,
+            "status": "skipped" if post_status in {"local-dev-skipped", "dirty-skipped"} else str(post_status or "skipped"),
+            "divergence_key": f"{cur_local}:{cur_remote}",
+            "local_sha": cur_local,
+            "remote_sha": cur_remote,
+            "ahead": int(post_sync.get("ahead") or 0),
+            "behind": int(post_sync.get("behind") or 0),
+            "attempts": attempts,
+            "max_attempts": max_attempts,
+            "updated_at": iso(current),
+            "summary": str(post_sync.get("reason") or f"post-resolution sync deferred ({post_status})"),
+        }
+        ledger.set_branch_sync_state(repo_name, deferred_state)
+        results.append(deferred_state)
+    return results
+
+
+def _handle_repo_branch_sync_result(
+    config: dict[str, Any],
+    ledger: Ledger,
+    run_id: str | None,
+    repository: dict[str, Any],
+    sync_result: dict[str, Any],
+    *,
+    at: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Update ledger branch_sync state and dispatch bounded conflict resolution when needed."""
+    current = at or now()
+    repo_name = str(repository["repository"])
+    repo_path = Path(repository["repo_path"])
+    status = sync_result.get("status")
+    existing = ledger.branch_sync_state(repo_name)
+    policy = config.get("policy", {})
+    max_resolutions = int(policy.get("max_branch_sync_resolutions", 2))
+
+    if status in {"synced", "up-to-date"}:
+        if sync_result.get("push_failed"):
+            branch = str(sync_result.get("branch") or "main")
+            local_sha = str(sync_result.get("local_sha") or _rev_sha(repo_path, f"refs/heads/{branch}") or "")
+            remote_sha = str(sync_result.get("remote_sha") or _rev_sha(repo_path, f"refs/remotes/origin/{branch}") or "")
+            push_failed_state = {
+                "repository": repo_name,
+                "repo_path": str(repo_path),
+                "branch": branch,
+                "status": "push-failed",
+                "divergence_key": f"{local_sha}:{remote_sha}",
+                "local_sha": local_sha,
+                "remote_sha": remote_sha,
+                "ahead": int(sync_result.get("ahead") or 0),
+                "behind": 0,
+                "attempts": int(existing.get("attempts", 0)) if existing else 0,
+                "max_attempts": max_resolutions,
+                "updated_at": iso(current),
+                "summary": f"host git push origin {branch} failed: {sync_result['push_failed']}",
+            }
+            ledger.set_branch_sync_state(repo_name, push_failed_state)
+            return {**sync_result, "branch_sync_state": push_failed_state}
+        if existing and existing.get("status") != "synced":
+            ledger.clear_branch_sync_state(repo_name)
+        return sync_result
+
+    if status == "push-failed":
+        branch = str(sync_result.get("branch") or "main")
+        local_sha = str(sync_result.get("local_sha") or _rev_sha(repo_path, f"refs/heads/{branch}") or "")
+        remote_sha = str(sync_result.get("remote_sha") or _rev_sha(repo_path, f"refs/remotes/origin/{branch}") or "")
+        push_failed_state = {
+            "repository": repo_name,
+            "repo_path": str(repo_path),
+            "branch": branch,
+            "status": "push-failed",
+            "divergence_key": f"{local_sha}:{remote_sha}",
+            "local_sha": local_sha,
+            "remote_sha": remote_sha,
+            "ahead": int(sync_result.get("ahead") or 0),
+            "behind": int(sync_result.get("behind") or 0),
+            "attempts": int(existing.get("attempts", 0)) if existing else 0,
+            "max_attempts": max_resolutions,
+            "updated_at": iso(current),
+            "summary": f"host git push origin {branch} failed: {sync_result.get('reason') or 'push rejected'}",
+        }
+        ledger.set_branch_sync_state(repo_name, push_failed_state)
+        return {**sync_result, "branch_sync_state": push_failed_state}
+
+    if status == "diverged" and sync_result.get("conflict"):
+        if run_id is not None:
+            dispatched = dispatch_branch_sync_worker(
+                config, ledger, run_id, repository, sync_result, at=current,
+            )
+            return {**sync_result, "branch_sync_state": dispatched}
+        return sync_result
+
+    return sync_result
+
+
 def reconcile_pull_requests(
     config: dict[str, Any],
     ledger: Ledger,
     at: dt.datetime | None = None,
+    *,
+    run_id: str | None = None,
 ) -> list[dict[str, Any]]:
     policy = config.get("policy", {})
     publication = policy.get("publication", "auto-merge")
@@ -2621,6 +3390,9 @@ def reconcile_pull_requests(
             if sync_local_branch:
                 local_sync = sync_local_base_branch(
                     repository["repo_path"], base_branch, fetch=True, auto_push=auto_push_local_branch
+                )
+                local_sync = _handle_repo_branch_sync_result(
+                    config, ledger, run_id, repository, local_sync, at=current,
                 )
                 synced_repos.add(Path(repository["repo_path"]))
             else:
@@ -2745,6 +3517,10 @@ def reconcile_pull_requests(
                 continue
         base_branch_for_guard = str(pr.get("baseRefName") or "").strip() or None
         busy_reason = local_main_busy_reason(Path(repository["repo_path"]), base_branch_for_guard, at=current)
+        if not busy_reason:
+            bs_state = ledger.branch_sync_state(repository["repository"])
+            if bs_state and bs_state.get("status") == "resolving":
+                busy_reason = "local base branch divergence resolution in progress"
         if busy_reason:
             deferred_reason = f"auto-merge deferred: {busy_reason}"
             if attempt.get("summary") != deferred_reason:
@@ -2799,6 +3575,9 @@ def reconcile_pull_requests(
             local_sync = sync_local_base_branch(
                 repository["repo_path"], base_branch, fetch=True, auto_push=auto_push_local_branch
             )
+            local_sync = _handle_repo_branch_sync_result(
+                config, ledger, run_id, repository, local_sync, at=current,
+            )
             synced_repos.add(Path(repository["repo_path"]))
         else:
             command(["git", "-C", str(repository["repo_path"]), "fetch", "origin"])
@@ -2809,9 +3588,33 @@ def reconcile_pull_requests(
     if sync_local_branch:
         for repository in config.get("repositories", []):
             repo_path = Path(repository["repo_path"])
-            if repo_path not in synced_repos:
-                sync_local_base_branch(repo_path, None, fetch=False, auto_push=auto_push_local_branch)
+            if repo_path in synced_repos:
+                continue
+            repo_name = str(repository["repository"])
+            existing = ledger.branch_sync_state(repo_name)
+            if existing and existing.get("status") == "resolving":
                 synced_repos.add(repo_path)
+                continue
+            effective_auto_push = auto_push_local_branch
+            if existing and existing.get("status") == "push-failed":
+                # Fetch first on host to see if local or remote moved; avoid spamming failed pushes.
+                command(["git", "-C", str(repo_path), "fetch", "origin"])
+                branch_name = str(existing.get("branch") or _resolve_local_base_branch(repo_path, None) or "")
+                if branch_name:
+                    cur_key = (
+                        f"{_rev_sha(repo_path, f'refs/heads/{branch_name}') or ''}:"
+                        f"{_rev_sha(repo_path, f'refs/remotes/origin/{branch_name}') or ''}"
+                    )
+                    if cur_key == existing.get("divergence_key"):
+                        synced_repos.add(repo_path)
+                        continue
+            local_sync = sync_local_base_branch(
+                repo_path, None, fetch=True, auto_push=effective_auto_push
+            )
+            _handle_repo_branch_sync_result(
+                config, ledger, run_id, repository, local_sync, at=current,
+            )
+            synced_repos.add(repo_path)
     return updated
 
 
@@ -3175,7 +3978,8 @@ def main() -> int:
                     run_id = ensure_orca_run(config, ledger)
                     result, code = {
                         "completed": reconcile_workers(config, ledger),
-                        "pull_requests": reconcile_pull_requests(config, ledger),
+                        "branch_sync_completed": reconcile_branch_sync_workers(config, ledger),
+                        "pull_requests": reconcile_pull_requests(config, ledger, run_id=run_id),
                         "started": work_available(config, ledger, run_id),
                     }, 0
                 elif args.command_name == "once":
@@ -3183,7 +3987,8 @@ def main() -> int:
                     result, code = {
                         "detection": poll(config, ledger),
                         "completed": reconcile_workers(config, ledger),
-                        "pull_requests": reconcile_pull_requests(config, ledger),
+                        "branch_sync_completed": reconcile_branch_sync_workers(config, ledger),
+                        "pull_requests": reconcile_pull_requests(config, ledger, run_id=run_id),
                     }, 0
                     result["started"] = work_available(config, ledger, run_id)
                 else:
@@ -3208,7 +4013,8 @@ def main() -> int:
                             value = {
                                 "detection": poll(config, ledger),
                                 "completed": reconcile_workers(config, ledger),
-                                "pull_requests": reconcile_pull_requests(config, ledger),
+                                "branch_sync_completed": reconcile_branch_sync_workers(config, ledger),
+                                "pull_requests": reconcile_pull_requests(config, ledger, run_id=run_id),
                             }
                             value["started"] = work_available(config, ledger, run_id)
                             print(json.dumps(value, ensure_ascii=False), flush=True)

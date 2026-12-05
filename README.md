@@ -73,10 +73,10 @@
 - **依赖图**：识别 `Blocked by: #1`、`Depends on: #1`、`前置依赖: #1` 等同仓依赖；前置未完成时自动等待，依赖成环则标记 `blocked`。
 - **超时保护**：运行中持续刷新心跳，超过 45 分钟硬超时或 15 分钟无输出心跳超时即回收 Dispatch 并归档 `.patch`。
 - **自动发布与合并**：默认 `publication: "auto-merge"`。Worker 完成实现、自测与独立 Reviewer 复核后，协调器确定性执行 `pre_merge_commands`、push、建 PR、轮询 CI 与合并状态。CI 通过后自动 squash 合并、关闭 Issue、清理 worktree。
-- **冲突处理**：出现冲突时先尝试无冲突合并最新基线，必要时在 `policy.max_conflict_resolutions`（默认 2 次）内派发解冲突 Worker 原地更新 PR。
-- **本地分支同步**：`policy.auto_push_local_branch` 在 `auto-merge` 模式下默认开启（干净的本地已提交领先不会阻塞合并），`sync_local_branch`（默认 `true`）会双向同步本地分支：落后时快进拉齐、无冲突分叉时自动 rebase 并快进推送、仅本地领先时快进推送。
-- **同步安全**：仅在工作区干净且无本地直改锁时快进推送，绝不强推。
-- **合并暂缓保护**：若本地直改锁活跃或基线分支有未提交改动/Git 操作，则暂缓合并并记录原因。
+- **PR 冲突处理**：PR 出现冲突时先尝试无冲突合并最新基线，必要时在 `policy.max_conflict_resolutions`（默认 2 次）内派发解冲突 Worker 原地更新 PR。
+- **本地分支同步与分叉自愈**：`policy.auto_push_local_branch` 在 `auto-merge` 模式下默认开启（干净的本地已提交领先不会阻塞合并），`sync_local_branch`（默认 `true`）会双向同步本地分支：落后时快进拉齐、识别远端 squash merge 已覆盖的等价本地提交或无冲突分叉时自动 rebase 并快进推送、仅本地领先时快进推送；若仍存在真实文件冲突，守护进程在 `policy.max_branch_sync_resolutions`（默认 2 次）上限内自动派发隔离的分支分叉消解 Worker 在本地解冲突并跑通测试，再由宿主机原子更新基线分支并完成 `git fetch` 与非强制 `git push`，超限或推送被拒时停止重试并在账本与 TUI 明确告警。
+- **同步安全**：仅在工作区干净且无本地直改锁时快进推送或派发分叉消解，绝不强推。
+- **合并暂缓保护**：若本地直改锁活跃、基线分支有未提交改动/进行中的 Git 操作或正在自动消解基线分叉，则暂缓合并并记录原因。
 - **轻量模式与发布策略**：`--worker-mode lite` 或 TUI `/lite` 跳过独立 Reviewer 与账本仪式以节省 Token；`pr-only` 只建 PR，`never` 停在 `ready-for-review` 等人工验收。
 - **幂等账本**：SQLite schema v5 以不可变 Issue node ID 防止重复派单，记录依赖、所选 Agent、Orca Task/Dispatch/worktree、分支、base/head SHA、PR、合并时间、心跳与失败 `.patch`。
 - **重试与熔断**：未完成的 `failed` attempt 默认最多自动重试至总计 2 次，失败则熔断为 `needs-human` 并保留 `.patch`。
@@ -349,10 +349,10 @@ Three coordinated layers:
 - **Dependency graph**: parses same-repo prerequisites (`Blocked by: #1`, `Depends on: #1`, `前置依赖: #1`), waits until dependencies are locally `merged`/`accepted` or `CLOSED` on GitHub, and flags cycles as `blocked`.
 - **Timeout recovery**: refreshes worker heartbeats continuously and stops/releases timed-out workers (default 45m hard timeout, 15m heartbeat timeout) while archiving diffs to `.patch`.
 - **Automated publication & merge**: defaults to `publication: "auto-merge"`. After implementation, self-testing, and independent review, the coordinator deterministically runs `pre_merge_commands`, pushes the branch, opens a PR, and monitors CI and mergeability. Once CI passes, it squash-merges, closes the Issue, and cleans up the worktree.
-- **Conflict handling**: on conflicts, it first attempts a clean merge of the latest base branch, then queues a bounded conflict-resolution worker up to `policy.max_conflict_resolutions` (default `2`) that updates the existing PR branch in place.
-- **Bidirectional branch sync**: with `policy.auto_push_local_branch` enabled by default in `auto-merge` mode (clean committed local commits ahead of `origin` do not block auto-merge), `sync_local_branch` (default `true`) performs zero-AI sync—fast-forwarding when behind, auto-rebasing and fast-forward pushing conflict-free diverged commits, and fast-forward pushing clean ahead local commits.
-- **Sync safety**: sync only fast-forward pushes when the worktree is clean and no local direct-dev lock is active, and never force-pushes.
-- **Merge deferral guard**: merging is deferred with the reason recorded when a local direct-dev lock is active or the base branch has uncommitted changes or an in-progress Git operation.
+- **PR conflict handling**: on PR conflicts, it first attempts a clean merge of the latest base branch, then queues a bounded conflict-resolution worker up to `policy.max_conflict_resolutions` (default `2`) that updates the existing PR branch in place.
+- **Bidirectional branch sync & divergence recovery**: with `policy.auto_push_local_branch` enabled by default in `auto-merge` mode (clean committed local commits ahead of `origin` do not block auto-merge), `sync_local_branch` (default `true`) performs zero-AI sync—fast-forwarding when behind, deterministically skipping squash-subsumed local commits or auto-rebasing and fast-forward pushing conflict-free diverged commits, and fast-forward pushing clean ahead local commits. When file conflicts remain, the daemon dispatches an isolated branch-divergence resolution worker up to `policy.max_branch_sync_resolutions` (default `2`) to resolve conflicts and run tests locally without sandbox GitHub network access, after which the host atomically updates the base branch and completes `git fetch` + non-force `git push`, stopping visibly in the ledger and TUI if retries are exhausted or push is rejected.
+- **Sync safety**: sync only fast-forward pushes or dispatches divergence resolution when the worktree is clean and no local direct-dev lock is active, and never force-pushes.
+- **Merge deferral guard**: merging is deferred with the reason recorded when a local direct-dev lock is active, a local base-branch divergence resolution is running, or the base branch has uncommitted changes or an in-progress Git operation.
 - **Lite mode & publication policies**: `--worker-mode lite` or TUI `/lite` skips the separate Reviewer and ledger ceremony to save tokens; `pr-only` stops after opening a PR, and `never` stops at `ready-for-review` for manual acceptance.
 - **Idempotent ledger**: SQLite schema v5 deduplicates immutable Issue node IDs and tracks dependencies, selected Agents, Orca Task/Dispatch/worktree IDs, branches, base/head SHAs, PRs, merge timestamps, heartbeats, and failure `.patch` archives.
 - **Retries & circuit-breaks**: unfinished `failed` attempts retry automatically up to 2 total attempts by default, then circuit-break to `needs-human` with the `.patch` preserved.

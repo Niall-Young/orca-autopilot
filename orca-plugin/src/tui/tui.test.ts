@@ -1741,12 +1741,13 @@ test('inspectLocalBranchSync and diverged branch alert render one-click sync but
   const syncBox = buf.hitBoxes.find((b) => b.action === 'sync-diverged-branch')
   assert.ok(syncBox, 'expected 一键自动合并 hitbox for diverged branch alert')
 
-  // Conflict-free clean branch uses deterministic rebase directly without launching an agent
+  // Conflict-free clean branch uses deterministic rebase AND pushes when autoPush is enabled
   const rebaseCalls: string[] = []
   const cleanRes = await syncDivergedBranchFromTui({
     repoPath: '/tmp/demo-app',
     syncBranch: { branch: 'main', ahead: 1, behind: 1, hasConflict: false, dirty: false },
     defaultAgent: 'codex',
+    autoPush: true,
     runner: async (cmd, args) => {
       rebaseCalls.push(`${cmd} ${args.join(' ')}`)
       return { exitCode: 0, stdout: '', stderr: '' }
@@ -1754,6 +1755,58 @@ test('inspectLocalBranchSync and diverged branch alert render one-click sync but
   })
   assert.equal(cleanRes.mode, 'auto-rebase')
   assert.ok(rebaseCalls.some((c) => c.includes('git -C /tmp/demo-app rebase origin/main')))
+  assert.ok(rebaseCalls.some((c) => c.includes('git -C /tmp/demo-app push origin main')))
+
+  // autoPush: false skips git push after conflict-free rebase
+  const noPushCalls: string[] = []
+  await syncDivergedBranchFromTui({
+    repoPath: '/tmp/demo-app',
+    syncBranch: { branch: 'main', ahead: 1, behind: 1, hasConflict: false, dirty: false },
+    defaultAgent: 'codex',
+    autoPush: false,
+    runner: async (cmd, args) => {
+      noPushCalls.push(`${cmd} ${args.join(' ')}`)
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+  })
+  assert.ok(noPushCalls.some((c) => c.includes('git -C /tmp/demo-app rebase origin/main')))
+  assert.ok(!noPushCalls.some((c) => c.includes('push origin main')))
+
+  // Daemon actively resolving divergence suppresses manual intervention alert
+  const resolvingAlerts = buildSystemHealthAlerts({
+    repository: 'owner/demo-app',
+    autopilotInstalled: true,
+    branchSync: {
+      ...sync!,
+      daemonState: { status: 'resolving', attempts: 1, maxAttempts: 2, summary: 'Auto resolving' }
+    },
+    ledgerRows: [],
+    githubIssues: []
+  })
+  assert.equal(resolvingAlerts.find((a) => a.id === 'alert-branch-diverged'), undefined)
+
+  // Daemon push-failed surfaces exact host push error in alert
+  const pushFailedAlerts = buildSystemHealthAlerts({
+    repository: 'owner/demo-app',
+    autopilotInstalled: true,
+    branchSync: {
+      branch: 'main',
+      ahead: 1,
+      behind: 0,
+      hasConflict: false,
+      dirty: false,
+      daemonState: {
+        status: 'push-failed',
+        summary: 'host git push origin main failed: protected branch denied'
+      }
+    },
+    ledgerRows: [],
+    githubIssues: []
+  })
+  const pushAlert = pushFailedAlerts.find((a) => a.id === 'alert-branch-diverged')
+  assert.ok(pushAlert)
+  assert.equal(pushAlert.severity, 'error')
+  assert.ok(pushAlert.reason.includes('protected branch denied'))
 
   // Conflicting branch launches an Orca agent to resolve conflicts and push
   const agentCalls: Array<{ cmd: string; args: string[] }> = []
