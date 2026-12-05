@@ -33,6 +33,7 @@ import {
   runIssueAdminAction,
   sanitizeTerminalTitle,
   saveAgentConfig,
+  selectAgentTerminalChoice,
   setOrcaTerminalTitle,
   stopAutopilot,
   submitIssueFromTui,
@@ -58,6 +59,8 @@ export type IssueBoardTuiOptions = {
   writeOutput?: (chunk: string) => void
   title?: string
   setTerminalTitle?: (title: string) => Promise<boolean> | boolean
+  replyAgent?: typeof replyToAgentTerminal
+  selectAgentChoice?: typeof selectAgentTerminalChoice
 }
 
 export function parseTuiCliArgs(
@@ -96,6 +99,8 @@ export class IssueBoardTui {
   private readonly openUrl: (url: string) => Promise<void> | void
   private readonly writeOutput: (chunk: string) => void
   private readonly setTerminalTitle: (title: string) => Promise<boolean> | boolean
+  private readonly replyAgent: typeof replyToAgentTerminal
+  private readonly selectAgentChoice: typeof selectAgentTerminalChoice
   private customTitle: string | null
   private currentTerminalTitle = ''
   private readonly pendingHandoffs = new Map<string, PendingHandoff>()
@@ -118,6 +123,8 @@ export class IssueBoardTui {
     this.writeOutput = options?.writeOutput ?? ((chunk: string) => {
       process.stdout.write(chunk)
     })
+    this.replyAgent = options?.replyAgent ?? replyToAgentTerminal
+    this.selectAgentChoice = options?.selectAgentChoice ?? selectAgentTerminalChoice
     this.setTerminalTitle = options?.setTerminalTitle ?? ((title: string) => setOrcaTerminalTitle(title))
     const initialCustom = options?.title ? sanitizeTerminalTitle(options.title) : ''
     this.customTitle = initialCustom || null
@@ -659,12 +666,24 @@ export class IssueBoardTui {
       }
       case 'open-reply': {
         const item = payload as Extract<NeedsYouItem, { kind: 'agent-question' }>
+        const menu = item.choiceMenu
+        const initialChoiceIdx =
+          menu && menu.options.length > 0
+            ? Math.max(0, Math.min(menu.activeIndex, menu.options.length - 1))
+            : 0
+        const initialFocus: 'choices' | 'input' =
+          menu && menu.options.length > 0 && !menu.options[initialChoiceIdx]?.isCustomInput
+            ? 'choices'
+            : 'input'
         this.state.modal = {
           type: 'reply',
           item,
           text: '',
           attachments: [],
-          sending: false
+          sending: false,
+          selectedChoiceIndex: initialChoiceIdx,
+          focusArea: initialFocus,
+          choiceScroll: 0
         }
         this.render()
         return
@@ -744,6 +763,35 @@ export class IssueBoardTui {
         const next = removeInlineAttachmentById(this.state.modal.text, this.state.modal.attachments, id)
         this.state.modal.text = next.text
         this.state.modal.attachments = next.attachments
+        this.render()
+        return
+      }
+      case 'reply-select-choice': {
+        if (this.state.modal.type !== 'reply' || this.state.modal.sending) return
+        const menu = this.state.modal.item.choiceMenu
+        const idx = Number(payload)
+        if (!menu || !Number.isInteger(idx) || idx < 0 || idx >= menu.options.length) return
+        this.state.modal.selectedChoiceIndex = idx
+        const opt = menu.options[idx]
+        if (opt?.isCustomInput) {
+          this.state.modal.focusArea = 'input'
+          this.render()
+        } else {
+          this.state.modal.focusArea = 'choices'
+          void this.handleReplySubmit()
+        }
+        return
+      }
+      case 'reply-focus-input': {
+        if (this.state.modal.type !== 'reply' || this.state.modal.sending) return
+        const menu = this.state.modal.item.choiceMenu
+        this.state.modal.focusArea = 'input'
+        if (menu) {
+          const customIdx = menu.options.findIndex((o) => o.isCustomInput)
+          if (customIdx >= 0) {
+            this.state.modal.selectedChoiceIndex = customIdx
+          }
+        }
         this.render()
         return
       }
@@ -1082,10 +1130,55 @@ export class IssueBoardTui {
     }
 
     if (modal.type === 'reply') {
+      const menu = modal.item.choiceMenu
+      const hasMenu = Boolean(menu && menu.options.length > 0)
+      const focusCustomInputIfAvailable = () => {
+        modal.focusArea = 'input'
+        if (menu) {
+          const customIdx = menu.options.findIndex((o) => o.isCustomInput)
+          if (customIdx >= 0) {
+            modal.selectedChoiceIndex = customIdx
+          }
+        }
+      }
+
       if (ev.type === 'key') {
-        if (ev.key === 'enter') {
+        if (hasMenu && menu && (ev.key === 'up' || ev.key === 'down')) {
+          const current = modal.selectedChoiceIndex ?? menu.activeIndex ?? 0
+          const nextIdx =
+            ev.key === 'up'
+              ? Math.max(0, current - 1)
+              : Math.min(menu.options.length - 1, current + 1)
+          modal.selectedChoiceIndex = nextIdx
+          modal.focusArea = menu.options[nextIdx]?.isCustomInput ? 'input' : 'choices'
+          this.render()
+        } else if (hasMenu && ev.key === 'tab') {
+          const currentFocus = modal.focusArea ?? 'choices'
+          if (currentFocus === 'choices') {
+            focusCustomInputIfAvailable()
+          } else {
+            modal.focusArea = 'choices'
+          }
+          this.render()
+        } else if (ev.key === 'enter') {
+          if (hasMenu && menu) {
+            const idx = Math.max(
+              0,
+              Math.min(modal.selectedChoiceIndex ?? menu.activeIndex ?? 0, menu.options.length - 1)
+            )
+            const opt = menu.options[idx]
+            const focusArea = modal.focusArea ?? (opt?.isCustomInput ? 'input' : 'choices')
+            if (opt?.isCustomInput && focusArea === 'choices' && !modal.text.trim() && modal.attachments.length === 0) {
+              modal.focusArea = 'input'
+              this.render()
+              return
+            }
+          }
           void this.handleReplySubmit()
         } else if (ev.ctrl && ev.key === 'v') {
+          if (hasMenu && modal.focusArea !== 'input') {
+            focusCustomInputIfAvailable()
+          }
           void this.handlePasteClipboardImage()
         } else if (ev.ctrl && ev.key === 'u') {
           modal.text = ''
@@ -1098,6 +1191,9 @@ export class IssueBoardTui {
           this.render()
         }
       } else if (ev.type === 'paste') {
+        if (hasMenu && modal.focusArea !== 'input') {
+          focusCustomInputIfAvailable()
+        }
         const repoPath = this.state.snapshot?.repoPath || this.targetPath
         try {
           const attached = attachLocalFilePaths(repoPath, ev.text)
@@ -1117,6 +1213,9 @@ export class IssueBoardTui {
         modal.text += ev.text.replace(/\r?\n/g, ' ')
         this.render()
       } else if (ev.type === 'text') {
+        if (hasMenu && modal.focusArea !== 'input') {
+          focusCustomInputIfAvailable()
+        }
         modal.text += ev.text
         this.render()
       }
@@ -1235,7 +1334,49 @@ export class IssueBoardTui {
     this.render()
     try {
       const cleanedMessage = stripInlineAttachmentTokens(modal.text, modal.attachments)
-      await replyToAgentTerminal(modal.item.terminalId, cleanedMessage, modal.attachments)
+      const menu = modal.item.choiceMenu
+      if (menu && menu.options.length > 0) {
+        const selectedIdx = Math.max(
+          0,
+          Math.min(modal.selectedChoiceIndex ?? menu.activeIndex ?? 0, menu.options.length - 1)
+        )
+        const selectedOpt = menu.options[selectedIdx]
+        const focusArea = modal.focusArea ?? (selectedOpt?.isCustomInput ? 'input' : 'choices')
+
+        if (focusArea === 'choices' && !selectedOpt?.isCustomInput) {
+          await this.selectAgentChoice({
+            terminalId: modal.item.terminalId,
+            activeIndex: menu.activeIndex,
+            targetIndex: selectedIdx,
+            isCustomInput: false
+          })
+        } else if (selectedOpt?.isCustomInput) {
+          await this.selectAgentChoice({
+            terminalId: modal.item.terminalId,
+            activeIndex: menu.activeIndex,
+            targetIndex: selectedIdx,
+            isCustomInput: true,
+            customText: cleanedMessage,
+            attachments: modal.attachments
+          })
+        } else {
+          const customIdx = menu.options.findIndex((o) => o.isCustomInput)
+          if (customIdx >= 0) {
+            await this.selectAgentChoice({
+              terminalId: modal.item.terminalId,
+              activeIndex: menu.activeIndex,
+              targetIndex: customIdx,
+              isCustomInput: true,
+              customText: cleanedMessage,
+              attachments: modal.attachments
+            })
+          } else {
+            await this.replyAgent(modal.item.terminalId, cleanedMessage, modal.attachments)
+          }
+        }
+      } else {
+        await this.replyAgent(modal.item.terminalId, cleanedMessage, modal.attachments)
+      }
       this.state.modal = { type: 'none' }
       this.render()
       void this.refresh(true)
@@ -1250,7 +1391,7 @@ export class IssueBoardTui {
     this.state.busyIds.add(item.id)
     this.render()
     try {
-      await replyToAgentTerminal(
+      await this.replyAgent(
         item.terminalId,
         pick({
           es: 'De acuerdo, continuá con la ejecución',

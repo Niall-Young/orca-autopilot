@@ -46,12 +46,26 @@ export type BranchSyncStatus = {
   daemonState?: BranchSyncDaemonState | null
 }
 
+export type AgentQuestionChoice = {
+  index: number
+  label: string
+  number?: number
+  isCustomInput?: boolean
+}
+
+export type AgentQuestionChoiceMenu = {
+  prompt: string
+  options: AgentQuestionChoice[]
+  activeIndex: number
+}
+
 export type NeedsYouItem =
   | {
       id: string
       kind: 'agent-question'
       title: string
       question: string
+      choiceMenu?: AgentQuestionChoiceMenu
       terminalId: string
       workspaceId: string
       agentName: string

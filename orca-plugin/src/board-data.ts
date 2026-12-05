@@ -18,6 +18,8 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { getLocale, pick } from './i18n'
 import type {
+  AgentQuestionChoice,
+  AgentQuestionChoiceMenu,
   AttachmentPayload,
   BoardSnapshot,
   BranchSyncDaemonState,
@@ -1682,7 +1684,190 @@ export function hasHandoffCreatedIssue(params: {
   return false
 }
 
-export function extractTerminalQuestion(rawOutput: string): string {
+const CHOICE_MENU_NAV_HINT_PATTERNS: readonly RegExp[] = [
+  /↑\/↓\s*Navigate/i,
+  /\benter\s+Select\b/i,
+  /\besc\s+(?:Skip|to\s+cancel)\b/i,
+  /(?:Use\s+↑\/↓|arrow\s+keys).*(?:select|navigate)/i
+]
+
+const CHOICE_OPTION_LINE_RE = /^(?:([>❯›▸●◉])\s+)?(\d+)[.)]\s+(.+)$/
+const CHOICE_DIVIDER_RE = /^[─━═\-_=│┃┌┐└┘├┤┬┴┼]{3,}$/
+
+function isChoiceNavHintLine(line: string): boolean {
+  return CHOICE_MENU_NAV_HINT_PATTERNS.some((pattern) => pattern.test(line))
+}
+
+function isCustomInputChoiceLabel(label: string): boolean {
+  const clean = label.trim()
+  return (
+    /^(?:write-?in|other|custom(?:\s+(?:input|answer|reply|option))?|type\s+(?:your\s+own|something|a\s+custom)|enter\s+custom|自定义(?:输入|回复|选项)?|其他)(?:\s*(?:\.\.\.|…))?$/i.test(
+      clean
+    ) || /^write-?in(?:\.\.\.|…|\b)/i.test(clean)
+  )
+}
+
+export function parseTerminalChoiceMenu(rawOutput: string): AgentQuestionChoiceMenu | null {
+  if (!rawOutput) return null
+  const clean = stripTerminalAnsi(rawOutput)
+  const rawLines = clean.split('\n')
+
+  let cursor = rawLines.length - 1
+  let hasNavHint = false
+
+  while (cursor >= 0) {
+    const trimmed = rawLines[cursor].trim()
+    if (!trimmed) {
+      cursor -= 1
+      continue
+    }
+    if (isChoiceNavHintLine(trimmed)) {
+      hasNavHint = true
+      cursor -= 1
+      continue
+    }
+    if (TERMINAL_CHROME_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+      cursor -= 1
+      continue
+    }
+    break
+  }
+
+  if (cursor < 0) return null
+
+  type ParsedOption = {
+    number: number
+    label: string
+    isActive: boolean
+    lineIndex: number
+  }
+
+  const reversedOptions: ParsedOption[] = []
+  let pendingContinuation: string[] = []
+  let hasActiveMarker = false
+
+  for (let i = cursor; i >= 0; i -= 1) {
+    const trimmed = rawLines[i].trim()
+    if (!trimmed) {
+      if (reversedOptions.length > 0) break
+      continue
+    }
+    if (CHOICE_DIVIDER_RE.test(trimmed) || isChoiceNavHintLine(trimmed)) {
+      if (isChoiceNavHintLine(trimmed)) hasNavHint = true
+      break
+    }
+    if (TERMINAL_CHROME_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+      if (reversedOptions.length > 0) break
+      continue
+    }
+
+    const match = trimmed.match(CHOICE_OPTION_LINE_RE)
+    if (match) {
+      const marker = match[1]
+      const num = Number(match[2])
+      let label = match[3].trim()
+      if (pendingContinuation.length > 0) {
+        label = `${label} ${pendingContinuation.reverse().join(' ')}`.trim()
+        pendingContinuation = []
+      }
+      if (marker) hasActiveMarker = true
+      reversedOptions.push({
+        number: num,
+        label,
+        isActive: Boolean(marker),
+        lineIndex: i
+      })
+      if (num === 1) break
+      continue
+    }
+
+    // Allow up to 2 wrapped continuation lines belonging to a numbered option above
+    if (
+      reversedOptions.length > 0 &&
+      pendingContinuation.length < 2 &&
+      !/^Question(?:\s+\d+\/\d+)?:/i.test(trimmed)
+    ) {
+      pendingContinuation.push(trimmed)
+      continue
+    }
+
+    break
+  }
+
+  if (reversedOptions.length < 2) return null
+  if (!hasActiveMarker && !hasNavHint) return null
+
+  const ordered = reversedOptions.reverse()
+  for (let i = 0; i < ordered.length; i += 1) {
+    if (ordered[i].number !== i + 1) return null
+  }
+
+  const activeIdxFound = ordered.findIndex((o) => o.isActive)
+  const activeIndex = activeIdxFound >= 0 ? activeIdxFound : 0
+  const firstOptionLineIdx = ordered[0].lineIndex
+
+  // Extract the full question stem above the first option line
+  const promptLines: string[] = []
+  let sawPromptContent = false
+  for (let i = firstOptionLineIdx - 1; i >= 0; i -= 1) {
+    const trimmed = rawLines[i].trim()
+    if (!trimmed) {
+      if (sawPromptContent) break
+      continue
+    }
+    if (
+      CHOICE_DIVIDER_RE.test(trimmed) ||
+      /^Question$/i.test(trimmed) ||
+      isChoiceNavHintLine(trimmed) ||
+      TERMINAL_CHROME_PATTERNS.some((pattern) => pattern.test(trimmed))
+    ) {
+      break
+    }
+    sawPromptContent = true
+    promptLines.push(trimmed)
+    if (/^Question(?:\s+\d+\/\d+)?:/i.test(trimmed)) break
+    if (promptLines.length >= 8) break
+  }
+
+  const orderedPrompt = promptLines.reverse()
+  const explicitQuestionIdx = orderedPrompt.findIndex((l) => /^Question(?:\s+\d+\/\d+)?:/i.test(l))
+  const finalPromptLines =
+    explicitQuestionIdx >= 0 ? orderedPrompt.slice(explicitQuestionIdx) : orderedPrompt
+  const prompt = finalPromptLines.join('\n').trim()
+
+  const options: AgentQuestionChoice[] = ordered.map((opt, idx) => ({
+    index: idx,
+    number: opt.number,
+    label: opt.label,
+    isCustomInput: isCustomInputChoiceLabel(opt.label)
+  }))
+
+  return {
+    prompt,
+    options,
+    activeIndex
+  }
+}
+
+export function formatChoiceMenuSummary(menu: AgentQuestionChoiceMenu): string {
+  const optionLines = menu.options.map(
+    (opt, idx) => `${idx === menu.activeIndex ? '> ' : '  '}${opt.number ?? idx + 1}. ${opt.label}`
+  )
+  return menu.prompt ? `${menu.prompt}\n${optionLines.join('\n')}` : optionLines.join('\n')
+}
+
+export function extractTerminalQuestionDetails(rawOutput: string): {
+  question: string
+  choiceMenu?: AgentQuestionChoiceMenu
+} {
+  const choiceMenu = parseTerminalChoiceMenu(rawOutput)
+  if (choiceMenu) {
+    return {
+      question: formatChoiceMenuSummary(choiceMenu),
+      choiceMenu
+    }
+  }
+
   const clean = stripTerminalAnsi(rawOutput)
   const lines = clean
     .split('\n')
@@ -1693,13 +1878,21 @@ export function extractTerminalQuestion(rawOutput: string): string {
     )
 
   if (lines.length === 0) {
-    return pick({
-      es: 'El agente en segundo plano espera tu confirmación. Podés responderle o pulsar «Aprobar y seguir».',
-      en: 'Background agent is waiting for your input. Reply directly or click "Approve & continue".',
-      zh: '后台任务正在等待你的确认或输入，你可以直接回复指示，或点击「同意继续」。'
-    })
+    return {
+      question: pick({
+        es: 'El agente en segundo plano espera tu confirmación. Podés responderle o pulsar «Aprobar y seguir».',
+        en: 'Background agent is waiting for your input. Reply directly or click "Approve & continue".',
+        zh: '后台任务正在等待你的确认或输入，你可以直接回复指示，或点击「同意继续」。'
+      })
+    }
   }
-  return lines.slice(-8).join('\n').slice(0, 700)
+  return {
+    question: lines.slice(-8).join('\n').slice(0, 700)
+  }
+}
+
+export function extractTerminalQuestion(rawOutput: string): string {
+  return extractTerminalQuestionDetails(rawOutput).question
 }
 
 export async function inspectLocalBranchSync(

@@ -12,6 +12,7 @@ import {
   buildSystemHealthAlerts,
   classifyAutopilotManagedSession,
   extractTerminalQuestion,
+  extractTerminalQuestionDetails,
   fetchGithubPullRequests,
   findAutopilotConfigForRepo,
   findBundledHandoffSkill,
@@ -23,6 +24,7 @@ import {
   mergeBoardItems,
   normalizePullRequests,
   parseGithubRepoFromRemote,
+  parseTerminalChoiceMenu,
   resolvePreferredAgent,
   saveAttachmentsLocally,
   summarizePrChecks,
@@ -920,4 +922,59 @@ test('findAutopilotConfigForRepo reads handoff_agent and buildAutopilotInstallAr
   } finally {
     rmSync(stateRoot, { recursive: true, force: true })
   }
+})
+
+test('parseTerminalChoiceMenu preserves full antigravity Question stem, options, activeIndex, and Write-in flag', () => {
+  const raw = [
+    '上方的引用卡片里已转为纯文本）。请问「标签都给我干出来了」具体指哪种现象，以及期望效果是什么？',
+    '\u001b[33mQuestion\u001b[0m',
+    '──────────────────────────────────────────────────────────────────────',
+    'Question 1/1: 对照截图没看到露出的原始标签文本（上方 AI 气泡中 `getAllMeditations()` 等为行内代码胶囊，中间 `hello`',
+    '上方的引用卡片里已转为纯文本）。请问「标签都给我干出来了」具体指哪种现象，以及期望效果是什么？',
+    '',
+    '\u001b[34m> 1. 引用回复卡片把原消息的行内代码样式/标签弄丢了（希望保留行内代码等富文本渲染，而不是纯文本）\u001b[0m',
+    '  2. 截图贴错或没截到真正露出原始标签（如 XML/Markdown/系统标签）的那条历史回复消息',
+    '  3. AI 回复气泡里的行内代码胶囊样式（getAllMeditations() 等）解析/显示异常',
+    '  4. 历史消息重开或上下文组装时，回复消息被错误解析出了原始标签文本（如 [回复 1] 或 <context> 等）',
+    '  5. Write-in...',
+    '',
+    '  ↑/↓ Navigate · enter Select · esc Skip',
+    'esc to cancel'
+  ].join('\n')
+
+  const menu = parseTerminalChoiceMenu(raw)
+  assert.ok(menu, 'should parse interactive antigravity Question menu')
+  assert.ok(menu.prompt.startsWith('Question 1/1: 对照截图没看到露出的原始标签文本'))
+  assert.ok(menu.prompt.includes('具体指哪种现象，以及期望效果是什么？'))
+  assert.equal(menu.activeIndex, 0)
+  assert.equal(menu.options.length, 5)
+  assert.equal(menu.options[0]?.number, 1)
+  assert.equal(menu.options[0]?.isCustomInput, false)
+  assert.equal(menu.options[4]?.label, 'Write-in...')
+  assert.equal(menu.options[4]?.isCustomInput, true)
+
+  const details = extractTerminalQuestionDetails(raw)
+  assert.ok(details.choiceMenu)
+  assert.ok(details.question.includes('Question 1/1: 对照截图没看到露出的原始标签文本'))
+  assert.ok(!details.question.includes('↑/↓ Navigate'))
+
+  // When option 3 is highlighted in terminal
+  const movedRaw = raw
+    .replace('> 1. ', '  1. ')
+    .replace('  3. ', '> 3. ')
+  const movedMenu = parseTerminalChoiceMenu(movedRaw)
+  assert.equal(movedMenu?.activeIndex, 2)
+
+  // Plain numbered prose without active pointer or navigation hint must NOT be parsed as interactive menu
+  const plainProse = [
+    '请确认您的期望更接近哪种方案：',
+    '1. 默认关闭 Skill 提单',
+    '2. 新增第 3 个独立开关',
+    '> Auto mode: edits',
+    '? for shortcuts'
+  ].join('\n')
+  assert.equal(parseTerminalChoiceMenu(plainProse), null)
+  const plainDetails = extractTerminalQuestionDetails(plainProse)
+  assert.equal(plainDetails.choiceMenu, undefined)
+  assert.ok(plainDetails.question.includes('1. 默认关闭 Skill 提单'))
 })

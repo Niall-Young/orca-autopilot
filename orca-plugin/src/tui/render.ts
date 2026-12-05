@@ -56,6 +56,9 @@ export type ModalState =
       text: string
       attachments: InlineAttachment[]
       sending: boolean
+      selectedChoiceIndex?: number
+      focusArea?: 'choices' | 'input'
+      choiceScroll?: number
     }
 
 export type TuiState = {
@@ -1060,10 +1063,14 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
   if (modal.type === 'none') return
 
   const mw = Math.min(Math.max(52, Math.floor(width * 0.74)), Math.max(24, width - 4))
+  const replyChoiceCount =
+    modal.type === 'reply' && modal.item.choiceMenu ? modal.item.choiceMenu.options.length : 0
   const mh =
     modal.type === 'settings'
       ? Math.min(18, Math.max(12, height - 4))
-      : Math.min(18, height - 4)
+      : replyChoiceCount > 0
+        ? Math.min(Math.max(18, Math.min(26, 13 + replyChoiceCount)), Math.max(12, height - 4))
+        : Math.min(18, height - 4)
   const mx = Math.floor((width - mw) / 2)
   const my = Math.floor((height - mh) / 2)
 
@@ -1269,6 +1276,143 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
   }
 
   if (modal.type === 'reply') {
+    const menu = modal.item.choiceMenu
+    if (menu && menu.options.length > 0) {
+      const selectedIdx = Math.max(
+        0,
+        Math.min(modal.selectedChoiceIndex ?? menu.activeIndex ?? 0, menu.options.length - 1)
+      )
+      const selectedOpt = menu.options[selectedIdx]
+      const focusArea = modal.focusArea ?? (selectedOpt?.isCustomInput ? 'input' : 'choices')
+
+      const footerY = my + mh - 2
+      const inputTop = Math.max(my + 6, footerY - 5)
+      const topBudget = Math.max(4, inputTop - (my + 2))
+      const desiredOptionRows = Math.min(menu.options.length, Math.max(2, topBudget - 3))
+      const maxPromptLines = Math.max(1, Math.min(4, topBudget - desiredOptionRows - 1))
+      const promptText = menu.prompt || modal.item.question
+      const pLines = wrapTextToWidth(promptText, iw, maxPromptLines)
+      pLines.forEach((l, i) => buf.writeText(ix, my + 2 + i, l, PALETTE.bright, iw))
+
+      const hintY = my + 2 + pLines.length
+      if (hintY < inputTop - 1) {
+        buf.writeText(
+          ix,
+          hintY,
+          pick({
+            es: '↑↓ elegir · Enter confirmar · Tab escribir · clic en opción',
+            en: '↑↓ select · Enter confirm · Tab input · click option',
+            zh: '↑↓ 切换选项 · Enter 确认 · Tab 切换输入框 · 点击直选'
+          }),
+          PALETTE.dim,
+          iw
+        )
+      }
+
+      const optionsStartY = Math.min(inputTop - 1, hintY + 1)
+      const optionRows = Math.max(1, inputTop - optionsStartY)
+      let scrollStart = modal.choiceScroll ?? 0
+      if (selectedIdx < scrollStart) scrollStart = selectedIdx
+      if (selectedIdx >= scrollStart + optionRows) {
+        scrollStart = selectedIdx - optionRows + 1
+      }
+      scrollStart = Math.max(0, Math.min(scrollStart, Math.max(0, menu.options.length - optionRows)))
+
+      for (let row = 0; row < Math.min(menu.options.length - scrollStart, optionRows); row += 1) {
+        const optIdx = scrollStart + row
+        const opt = menu.options[optIdx]
+        const rowY = optionsStartY + row
+        const isSelected = optIdx === selectedIdx
+        const prefix = isSelected ? '❯ ' : '  '
+        const numPart = `${opt.number ?? optIdx + 1}. `
+        const labelStyle =
+          isSelected && focusArea === 'choices'
+            ? PALETTE.accentBold
+            : isSelected
+              ? PALETTE.bright
+              : PALETTE.text
+        let cx = ix
+        cx += buf.writeText(
+          cx,
+          rowY,
+          prefix,
+          isSelected ? PALETTE.accentBold : PALETTE.dim,
+          iw
+        )
+        cx += buf.writeText(
+          cx,
+          rowY,
+          numPart,
+          isSelected ? PALETTE.accentBold : PALETTE.dim,
+          Math.max(0, ix + iw - cx)
+        )
+        buf.writeText(cx, rowY, opt.label, labelStyle, Math.max(0, ix + iw - cx))
+        buf.addHitBox(ix, rowY, iw, 1, 'reply-select-choice', optIdx)
+      }
+
+      const inputBorder = focusArea === 'input' ? PALETTE.borderActive : PALETTE.border
+      buf.drawHLine(ix, inputTop, iw, inputBorder)
+      buf.writeText(ix, inputTop + 1, '❯', focusArea === 'input' ? PALETTE.accentBold : PALETTE.dim, 2)
+      buf.addHitBox(ix, inputTop, iw, 4, 'reply-focus-input')
+      const inputX = ix + 2
+      const inputY = inputTop + 1
+      const inputW = Math.max(1, iw - 2)
+      const placeholder = selectedOpt?.isCustomInput
+        ? pick({
+            es: 'Escribí tu respuesta personalizada…',
+            en: 'Type your custom reply…',
+            zh: '输入自定义回复…'
+          })
+        : pick({
+            es: 'Escribí texto libre o pulsá Tab…',
+            en: 'Type custom reply or press Tab…',
+            zh: '输入自由回复或按 Tab 切换…'
+          })
+      const rLines = modal.text ? wrapTextToWidth(modal.text, inputW, 2) : [placeholder]
+      rLines.forEach((l, i) =>
+        writeLineWithAttachmentTokens(
+          buf,
+          inputX,
+          inputY + i,
+          l,
+          modal.text ? PALETTE.text : PALETTE.dim,
+          inputW,
+          modal.attachments
+        )
+      )
+      if (!modal.sending && focusArea === 'input') {
+        const pos = modal.text
+          ? computeInputCursor(rLines, inputX, inputY, inputW)
+          : { x: inputX, y: inputY }
+        buf.setCursor(pos.x, pos.y)
+      }
+      buf.drawHLine(ix, inputTop + 3, iw, inputBorder)
+
+      let fx = ix
+      const submitLabel = modal.sending
+        ? pick({ es: 'Enviando…', en: 'Sending…', zh: '发送中…' })
+        : focusArea === 'choices' && !selectedOpt?.isCustomInput
+          ? pick({ es: 'Confirmar opción', en: 'Select option', zh: '确认选择' })
+          : pick({ es: 'Enviar', en: 'Send', zh: '发送' })
+      fx += buf.drawButton(fx, footerY, submitLabel, PALETTE.accentBg, 'reply-submit') + 2
+      fx +=
+        buf.drawLinkButton(
+          fx,
+          footerY,
+          pick({ es: '[Pegar ^V]', en: '[Paste ^V]', zh: '[贴图 ^V]' }),
+          PALETTE.muted,
+          'reply-paste-image'
+        ) + 2
+      buf.drawLinkButton(
+        fx,
+        footerY,
+        pick({ es: '[Cancelar]', en: '[Cancel]', zh: '[取消]' }),
+        PALETTE.muted,
+        'close-modal'
+      )
+      return
+    }
+
     const maxQuestionLines = Math.max(3, mh - 10)
     const qLines = wrapTextToWidth(modal.item.question, iw, maxQuestionLines)
     qLines.forEach((l, i) => buf.writeText(ix, my + 2 + i, l, PALETTE.muted, iw))
