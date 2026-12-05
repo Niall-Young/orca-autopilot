@@ -1586,7 +1586,7 @@ export async function submitIssueFromTui(params: {
         'utf8'
       )
     } catch {
-      // Best-effort lock write; coordinator still guards dirty/ahead local branch.
+      // Best-effort lock write; coordinator still guards dirty local base branch.
     }
 
     const prompt = buildLocalDevPrompt({

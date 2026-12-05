@@ -2089,7 +2089,7 @@ class IssueWatcherTests(unittest.TestCase):
             "headRefName": "repair/issue-90",
         }
 
-        # 1. Active local direct-dev lock defers auto-merge
+        # 1. Active local direct-dev lock defers auto-merge and records reason in ledger
         lock_path = WATCHER.git_common_dir(self.repo) / WATCHER.LOCAL_DEV_LOCK_FILENAME
         lock_path.write_text(json.dumps({
             "title": "本地直改测试",
@@ -2103,9 +2103,10 @@ class IssueWatcherTests(unittest.TestCase):
         self.assertEqual(1, len(updated))
         self.assertTrue(updated[0]["deferred_merge"])
         self.assertIn("active local direct-dev session", updated[0]["reason"])
+        self.assertEqual(updated[0]["reason"], ledger.open_pr_attempts()[0]["summary"])
         lock_path.unlink()
 
-        # 2. Dirty local main working tree defers auto-merge
+        # 2. Dirty local main working tree defers auto-merge and updates ledger summary
         dirty_file = self.repo / "uncommitted.txt"
         dirty_file.write_text("wip\n", encoding="utf-8")
         with mock.patch.object(WATCHER, "github_pr_view", return_value=open_pr), \
@@ -2114,14 +2115,22 @@ class IssueWatcherTests(unittest.TestCase):
         merge_mock.assert_not_called()
         self.assertTrue(updated_dirty[0]["deferred_merge"])
         self.assertIn("uncommitted changes", updated_dirty[0]["reason"])
+        self.assertEqual(updated_dirty[0]["reason"], ledger.open_pr_attempts()[0]["summary"])
         dirty_file.unlink()
 
-        # 3. Once clean and unlocked, auto-merge proceeds normally
+        # 3. Clean committed local main ahead of origin/main does NOT defer auto-merge
+        head_sha = WATCHER.git(self.repo, "rev-parse", "HEAD")
+        WATCHER.git(self.repo, "update-ref", "refs/remotes/origin/main", head_sha)
+        committed_file = self.repo / "local-committed.txt"
+        committed_file.write_text("committed locally\n", encoding="utf-8")
+        WATCHER.git(self.repo, "add", "local-committed.txt")
+        WATCHER.git(self.repo, "commit", "-m", "local unpushed commit")
+        self.assertIsNone(WATCHER.local_main_busy_reason(self.repo, "main"))
         with mock.patch.object(WATCHER, "github_pr_view", return_value=open_pr), \
              mock.patch.object(WATCHER, "merge_github_pr") as merge_mock, \
              mock.patch.object(WATCHER, "close_github_issue"), \
              mock.patch.object(WATCHER, "cleanup_attempt"), \
-             mock.patch.object(WATCHER, "sync_local_base_branch", return_value={"status": "up-to-date"}):
+             mock.patch.object(WATCHER, "sync_local_base_branch", return_value={"status": "synced", "mode": "auto-rebase"}):
             updated_ok = WATCHER.reconcile_pull_requests(config, ledger)
         merge_mock.assert_called_once_with("https://github.com/owner/repo/pull/90", "squash")
         self.assertEqual("merged", updated_ok[0]["status"])

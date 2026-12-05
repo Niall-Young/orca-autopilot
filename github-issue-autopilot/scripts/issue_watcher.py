@@ -2357,18 +2357,6 @@ def local_main_busy_reason(
     dirty = command(["git", "-C", str(repo), "status", "--porcelain"])
     if dirty.returncode == 0 and (dirty.stdout.strip() or _git_operation_in_progress(repo)):
         return f"local {branch} working tree has uncommitted changes"
-    remote_ref = f"refs/remotes/origin/{branch}"
-    local_ref = f"refs/heads/{branch}"
-    counts = command(["git", "-C", str(repo), "rev-list", "--left-right", "--count", f"{local_ref}...{remote_ref}"])
-    if counts.returncode == 0:
-        parts = counts.stdout.strip().split()
-        if len(parts) == 2:
-            try:
-                ahead = int(parts[0])
-                if ahead > 0:
-                    return f"local {branch} has {ahead} unpushed commit(s)"
-            except ValueError:
-                pass
     return None
 
 
@@ -2666,12 +2654,33 @@ def reconcile_pull_requests(
         base_branch_for_guard = str(pr.get("baseRefName") or "").strip() or None
         busy_reason = local_main_busy_reason(Path(repository["repo_path"]), base_branch_for_guard, at=current)
         if busy_reason:
+            deferred_reason = f"auto-merge deferred: {busy_reason}"
+            if attempt.get("summary") != deferred_reason:
+                ledger.finish(
+                    attempt["node_id"],
+                    attempt["attempt_number"],
+                    "pr-open",
+                    summary=deferred_reason,
+                )
+                if attempt.get("orca_worktree_id"):
+                    try:
+                        orca_call(
+                            config,
+                            "worktree",
+                            "set",
+                            "--worktree",
+                            f"id:{attempt['orca_worktree_id']}",
+                            "--comment",
+                            deferred_reason[:180],
+                        )
+                    except WatcherError:
+                        pass
             updated.append({
                 "url": attempt["url"],
                 "status": "pr-open",
                 "pr_url": pr_url,
                 "deferred_merge": True,
-                "reason": f"auto-merge deferred: {busy_reason}",
+                "reason": deferred_reason,
             })
             continue
         try:
