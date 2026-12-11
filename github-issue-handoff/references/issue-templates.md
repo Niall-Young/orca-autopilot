@@ -6,6 +6,8 @@ Every acceptance criterion must describe an observable result. Use `待确认` o
 
 When the Issue depends on another Issue in the same repository finishing first, declare it explicitly on its own line in `参考信息` using `Blocked by: #123` or `Depends on: #123` (comma-separated for multiple dependencies) so `github-issue-autopilot` can schedule it in dependency order.
 
+When the Issue has no functional ordering dependency on another open Issue, but modifies the same shared hotspot entry files (for example, shared launcher entrypoints, global routes, settings registries, or shared i18n tables), declare a shared conflict group on its own line in `参考信息` using `Conflict Group: launcher-settings`, `Scope: ui-entry`, or `冲突分组：launcher-settings` (comma-separated for multiple groups, such as `Conflict Group: launcher-settings, i18n-strings`). `github-issue-autopilot` also recognizes matching labels (`conflict-group:<name>`, `scope:<name>`). Same-repository Issues sharing any group run serially while unrelated Issues continue in parallel.
+
 ## Feature
 
 Title: `[Feature] <用结果描述功能>`

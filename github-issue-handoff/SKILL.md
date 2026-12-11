@@ -49,6 +49,9 @@ If a critical field cannot be derived, ask one focused question at a time. Do no
 
 - Search both open and closed Issues using the component, behavior, and distinctive terms from the proposed title. Read plausible matches. A high-confidence duplicate has the same underlying outcome or failure, not merely shared keywords.
 - For a high-confidence duplicate, stop and return the existing Issue URL with a short explanation. Create a new one only if the user explicitly insists after seeing the match.
+- Inspect currently open Issues and their `仓库上下文` paths for shared hotspot entry files (such as global routes, launcher/app entrypoints, settings registries, or shared i18n string tables). When the new Issue overlaps those hotspot paths with an open or in-progress Issue:
+  - If there is a strict functional prerequisite, declare `Depends on: #N` / `Blocked by: #N` on its own line in `参考信息`.
+  - If the Issues are functionally independent but touch the same hotspot files, declare a shared `Conflict Group: <group-id>` (or `Scope: <group-id>` / `冲突分组：<group-id>`, comma-separated for multiple groups; reuse the existing group ID if the open Issue already declares one) in `参考信息` so `github-issue-autopilot` automatically serializes that group without blocking unrelated Issues.
 - If the report may expose a vulnerability, secret, authentication bypass, or exploitable weakness, do not create a public Issue. Read the Security Policy and return its private reporting route.
 - Stop with a clear explanation if the repository is archived, Issues are disabled, access is unavailable, or repository guidance directs the user to another channel.
 

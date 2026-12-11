@@ -612,6 +612,60 @@ class AutopilotAdminTests(unittest.TestCase):
         self.assertTrue(health["ok"], health)
         self.assertTrue(health["configuration_matches"])
 
+    def test_status_reports_conflict_groups_and_waiting_reasons(self) -> None:
+        import importlib.util
+        watcher_path = Path(__file__).resolve().parents[1] / "github-issue-autopilot/scripts/issue_watcher.py"
+        spec = importlib.util.spec_from_file_location("watcher_for_admin_test", watcher_path)
+        assert spec and spec.loader
+        watcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watcher)
+
+        paths = ADMIN.build_paths("R_status_test")
+        config_path = Path(paths["config"])
+        db_path = Path(paths["database"])
+        config = ADMIN.build_config(
+            self.repo, {"id": "R_status_test", "nameWithOwner": "owner/repo"}, "owner", "/bin/orca",
+            "agent-ready", paths, "codex", ["codex"],
+        )
+        config["scheduler"]["automation_id"] = "auto-status"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        marker_path = ADMIN.git_common_dir(self.repo) / "github-issue-autopilot.json"
+        marker_path.write_text(json.dumps({"config": str(config_path)}), encoding="utf-8")
+
+        with watcher.Ledger(db_path, lease_seconds=3000) as ledger:
+            ledger.enqueue({
+                "id": "I_1",
+                "repository": "owner/repo",
+                "number": 1,
+                "url": "https://github.com/owner/repo/issues/1",
+                "title": "First launcher issue",
+                "body": "Conflict Group: launcher-settings",
+                "createdAt": "2026-08-27T01:00:00Z",
+                "updatedAt": "2026-08-27T01:00:00Z",
+            })
+            ledger.enqueue({
+                "id": "I_2",
+                "repository": "owner/repo",
+                "number": 2,
+                "url": "https://github.com/owner/repo/issues/2",
+                "title": "Second launcher issue",
+                "body": "冲突分组：launcher-settings",
+                "createdAt": "2026-08-27T01:01:00Z",
+                "updatedAt": "2026-08-27T01:01:00Z",
+            })
+            ledger.claim_many(3)
+
+        status = ADMIN.run_watcher(self.repo, "status")
+        self.assertEqual(6, status["schema_version"])
+        self.assertEqual(1, status["summary"]["waiting_on_conflict_groups"])
+        self.assertEqual(0, status["summary"]["waiting_on_dependencies"])
+        by_num = {item["issue_number"]: item for item in status["issues"]}
+        self.assertEqual(["launcher-settings"], by_num[1]["conflict_groups"])
+        self.assertEqual({}, by_num[1]["waiting_on_groups"])
+        self.assertEqual(["launcher-settings"], by_num[2]["conflict_groups"])
+        self.assertEqual({"launcher-settings": [1]}, by_num[2]["waiting_on_groups"])
+
 
 if __name__ == "__main__":
     unittest.main()

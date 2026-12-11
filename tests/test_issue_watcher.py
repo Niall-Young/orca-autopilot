@@ -1269,10 +1269,11 @@ class IssueWatcherTests(unittest.TestCase):
         )
         conn.close()
         ledger = self.ledger()
-        self.assertEqual("5", ledger.metadata("schema_version"))
+        self.assertEqual(str(WATCHER.LEDGER_VERSION), ledger.metadata("schema_version"))
         issue_cols = {row[1] for row in ledger.connection.execute("PRAGMA table_info(issues)")}
         attempt_cols = {row[1] for row in ledger.connection.execute("PRAGMA table_info(attempts)")}
         self.assertIn("depends_on", issue_cols)
+        self.assertIn("conflict_groups", issue_cols)
         self.assertTrue(
             {"last_heartbeat", "output_digest", "failure_patch_path", "pr_number", "pr_url", "merged_at"}
             .issubset(attempt_cols)
@@ -2534,6 +2535,238 @@ class IssueWatcherTests(unittest.TestCase):
         self.assertIn("protected branch denied", pf_state["summary"])
         # Verify local commit is intact (never dropped or reset)
         self.assertTrue((self.repo / "ahead-only.txt").is_file())
+
+    def test_parse_issue_conflict_groups_supports_english_chinese_labels_and_sanitizes(self) -> None:
+        body = (
+            "## 参考信息\n"
+            "- Conflict Group: `Launcher-Settings`, i18n.strings (共享文案)\n"
+            "- **Scope**: ui/entry\n"
+            "- 冲突分组：settings_routes、启动器入口\n"
+            "- 作用域：无\n"
+            "- Scope: update button colors and alignment in header\n"
+            "- Conflict Group: ../escape; rm -rf /, $(whoami), A, B\n"
+            "```markdown\n"
+            "Conflict Group: inside-code-fence\n"
+            "```\n"
+        )
+        labels = [
+            {"name": "agent-ready"},
+            {"name": "agent:codex"},
+            {"name": "conflict-group:Global-Nav"},
+            {"name": "scope:ui/entry, nav-bar"},
+            {"name": "conflict:bad;cmd"},
+        ]
+        groups = WATCHER.parse_issue_conflict_groups(body, labels=labels)
+        self.assertEqual(
+            [
+                "a",
+                "b",
+                "global-nav",
+                "i18n.strings",
+                "launcher-settings",
+                "nav-bar",
+                "settings_routes",
+                "ui/entry",
+                "启动器入口",
+            ],
+            groups,
+        )
+
+    def test_claim_many_serializes_same_conflict_group_and_parallelizes_others(self) -> None:
+        ledger = self.ledger()
+        issue1 = {**self.issue("I_1", 1), "body": "Conflict Group: launcher-settings"}
+        issue2 = {**self.issue("I_2", 2), "body": "冲突分组：launcher-settings"}
+        issue3 = {**self.issue("I_3", 3), "body": "Scope: settings-routes"}
+        issue4 = self.issue("I_4", 4)
+        for item in (issue1, issue2, issue3, issue4):
+            ledger.enqueue(item)
+
+        first_batch = ledger.claim_many(3)
+        self.assertEqual([1, 3, 4], [item["issue_number"] for item in first_batch])
+        self.assertEqual(["launcher-settings"], first_batch[0]["conflict_groups"])
+
+        snapshot = ledger.snapshot()
+        self.assertEqual(0, snapshot["summary"]["waiting_on_dependencies"])
+        self.assertEqual(1, snapshot["summary"]["waiting_on_conflict_groups"])
+        by_num = {item["issue_number"]: item for item in snapshot["issues"]}
+        self.assertEqual([], by_num[2]["waiting_on"])
+        self.assertEqual({"launcher-settings": [1]}, by_num[2]["waiting_on_groups"])
+        self.assertEqual("queued", by_num[2]["status"])
+
+        # Free worker slots on #3 and #4, and move #1 through running -> ready-for-review -> pr-open.
+        ledger.finish("I_3", 1, "merged", summary="done 3")
+        ledger.finish("I_4", 1, "merged", summary="done 4")
+        ledger.running("I_1", 1, pid=999999)
+        self.assertEqual([], ledger.claim_many(3))
+
+        ledger.finish("I_1", 1, "ready-for-review", summary="review 1")
+        self.assertEqual([], ledger.claim_many(3))
+        self.assertEqual({"launcher-settings": [1]}, ledger.snapshot()["issues"][1]["waiting_on_groups"])
+
+        ledger.finish("I_1", 1, "pr-open", summary="pr open 1", pr_url="https://github.com/owner/repo/pull/10")
+        self.assertEqual([], ledger.claim_many(3))
+        self.assertEqual({"launcher-settings": [1]}, ledger.snapshot()["issues"][1]["waiting_on_groups"])
+
+        # Once #1 merges, #2 is immediately eligible and claimed.
+        ledger.finish("I_1", 1, "merged", summary="merged 1")
+        second_batch = ledger.claim_many(3)
+        self.assertEqual([2], [item["issue_number"] for item in second_batch])
+        self.assertEqual(0, ledger.snapshot()["summary"]["waiting_on_conflict_groups"])
+
+    def test_claim_many_blocks_overlapping_multi_group_issues_within_batch(self) -> None:
+        ledger = self.ledger()
+        issue1 = {**self.issue("I_1", 1), "body": "Conflict Group: A, B"}
+        issue2 = {**self.issue("I_2", 2), "body": "Conflict Group: B, C"}
+        issue3 = {**self.issue("I_3", 3), "body": "Conflict Group: C, D"}
+        for item in (issue1, issue2, issue3):
+            ledger.enqueue(item)
+
+        claimed = ledger.claim_many(3)
+        # #1 occupies A,B -> #2 skipped (intersects B) -> #3 claimed (occupies C,D)
+        self.assertEqual([1, 3], [item["issue_number"] for item in claimed])
+
+        by_num = {item["issue_number"]: item for item in ledger.snapshot()["issues"]}
+        self.assertEqual({"b": [1], "c": [3]}, by_num[2]["waiting_on_groups"])
+
+        # Releasing only #1 still leaves #2 waiting on C held by #3.
+        ledger.finish("I_1", 1, "merged", summary="merged 1")
+        self.assertEqual([], ledger.claim_many(3))
+        by_num = {item["issue_number"]: item for item in ledger.snapshot()["issues"]}
+        self.assertEqual({"c": [3]}, by_num[2]["waiting_on_groups"])
+
+        # Once #3 also releases, #2 is claimed.
+        ledger.finish("I_3", 1, "merged", summary="merged 3")
+        next_batch = ledger.claim_many(3)
+        self.assertEqual([2], [item["issue_number"] for item in next_batch])
+
+    def test_conflict_group_releases_on_terminal_states_and_isolates_repositories(self) -> None:
+        ledger = self.ledger()
+        # Same group in a different repository must not block.
+        issue1 = {**self.issue("I_1", 1), "body": "Conflict Group: ui-entry"}
+        issue_other_repo = {
+            **self.issue("I_other", 1),
+            "repository": "owner/other-repo",
+            "url": "https://github.com/owner/other-repo/issues/1",
+            "body": "Conflict Group: ui-entry",
+        }
+        issue2 = {**self.issue("I_2", 2), "body": "Conflict Group: ui-entry"}
+        issue3 = {**self.issue("I_3", 3), "body": "Conflict Group: ui-entry"}
+        issue4 = {**self.issue("I_4", 4), "body": "Conflict Group: ui-entry"}
+        for item in (issue1, issue_other_repo, issue2, issue3, issue4):
+            ledger.enqueue(item)
+
+        batch1 = ledger.claim_many(3)
+        self.assertEqual(
+            [("owner/repo", 1), ("owner/other-repo", 1)],
+            [(item["repository"], item["issue_number"]) for item in batch1],
+        )
+
+        # failed releases group lock
+        ledger.finish("I_1", 1, "failed", summary="boom")
+        batch2 = ledger.claim_many(3)
+        self.assertEqual([2], [item["issue_number"] for item in batch2])
+
+        # needs-human releases group lock
+        ledger.finish("I_2", 1, "needs-human", summary="need decision")
+        batch3 = ledger.claim_many(3)
+        self.assertEqual([3], [item["issue_number"] for item in batch3])
+
+        # discarded releases group lock
+        ledger.finish("I_3", 1, "discarded", summary="discarded")
+        batch4 = ledger.claim_many(3)
+        self.assertEqual([4], [item["issue_number"] for item in batch4])
+
+    def test_conflict_groups_compose_with_depends_on_without_false_cycles(self) -> None:
+        ledger = self.ledger()
+        # #1 waits on external #99, so it must NOT occupy group 'ui' and starve #2.
+        issue1 = {
+            **self.issue("I_1", 1),
+            "body": "Depends on: #99\nConflict Group: ui",
+        }
+        issue2 = {
+            **self.issue("I_2", 2),
+            "body": "Conflict Group: ui",
+        }
+        # #3 depends on #2 AND shares group 'ui'.
+        issue3 = {
+            **self.issue("I_3", 3),
+            "body": "Depends on: #2\nConflict Group: ui",
+        }
+        # #4 and #5 form a real dependency cycle.
+        issue4 = {**self.issue("I_4", 4), "body": "Blocked by: #5\nConflict Group: cyc"}
+        issue5 = {**self.issue("I_5", 5), "body": "Blocked by: #4\nConflict Group: cyc"}
+        for item in (issue1, issue2, issue3, issue4, issue5):
+            ledger.enqueue(item)
+
+        claimed = ledger.claim_many(3, is_dependency_satisfied=lambda repo, num: False)
+        self.assertEqual([2], [item["issue_number"] for item in claimed])
+
+        snapshot = ledger.snapshot()
+        by_num = {item["issue_number"]: item for item in snapshot["issues"]}
+        self.assertEqual("queued", by_num[1]["status"])
+        self.assertEqual([99], by_num[1]["waiting_on"])
+        self.assertEqual({"ui": [2]}, by_num[1]["waiting_on_groups"])
+        self.assertEqual("queued", by_num[3]["status"])
+        self.assertEqual([2], by_num[3]["waiting_on"])
+        self.assertEqual({"ui": [2]}, by_num[3]["waiting_on_groups"])
+        self.assertEqual("blocked", by_num[4]["status"])
+        self.assertEqual("blocked", by_num[5]["status"])
+        self.assertEqual(2, snapshot["summary"]["waiting_on_dependencies"])
+        self.assertEqual(2, snapshot["summary"]["waiting_on_conflict_groups"])
+
+    def test_ledger_migrates_v5_database_to_v6_losslessly(self) -> None:
+        import sqlite3
+        conn = sqlite3.connect(self.db)
+        conn.executescript(
+            """
+            CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO metadata VALUES ('schema_version', '5');
+            CREATE TABLE issues (
+              node_id TEXT PRIMARY KEY, repository TEXT NOT NULL, issue_number INTEGER NOT NULL,
+              url TEXT NOT NULL UNIQUE, title TEXT NOT NULL, created_at TEXT NOT NULL,
+              issue_updated_at TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+              lease_started_at TEXT, lease_owner TEXT, pid INTEGER, summary TEXT,
+              returncode INTEGER, log_path TEXT, depends_on TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE events (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT NOT NULL, at TEXT NOT NULL,
+              kind TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE attempts (
+              node_id TEXT NOT NULL, attempt_number INTEGER NOT NULL, status TEXT NOT NULL,
+              lease_started_at TEXT, lease_owner TEXT, pid INTEGER, run_id TEXT,
+              worktree_path TEXT, branch TEXT, base_sha TEXT, head_sha TEXT, summary TEXT,
+              returncode INTEGER, log_path TEXT, agent_id TEXT, orca_task_id TEXT,
+              orca_dispatch_id TEXT, orca_worktree_id TEXT, last_heartbeat TEXT,
+              output_digest TEXT, failure_patch_path TEXT, pr_number INTEGER,
+              pr_url TEXT, merged_at TEXT, PRIMARY KEY(node_id, attempt_number)
+            );
+            INSERT INTO issues (
+              node_id, repository, issue_number, url, title, created_at, issue_updated_at,
+              status, attempts, depends_on
+            ) VALUES (
+              'I_old', 'owner/repo', 10, 'https://github.com/owner/repo/issues/10', 'Existing v5 issue',
+              '2026-08-27T01:00:00+00:00', '2026-08-27T01:00:00+00:00', 'running', 1, '[5]'
+            );
+            INSERT INTO attempts (
+              node_id, attempt_number, status, agent_id, pr_number
+            ) VALUES ('I_old', 1, 'running', 'codex', 42);
+            """
+        )
+        conn.close()
+
+        ledger = self.ledger()
+        self.assertEqual("6", ledger.metadata("schema_version"))
+        snapshot = ledger.snapshot()
+        self.assertEqual(1, len(snapshot["issues"]))
+        item = snapshot["issues"][0]
+        self.assertEqual(10, item["issue_number"])
+        self.assertEqual("running", item["status"])
+        self.assertEqual([5], item["depends_on"])
+        self.assertEqual([], item["conflict_groups"])
+        self.assertEqual({}, item["waiting_on_groups"])
+        self.assertEqual(1, len(item["attempt_history"]))
+        self.assertEqual(42, item["attempt_history"][0]["pr_number"])
 
 
 if __name__ == "__main__":

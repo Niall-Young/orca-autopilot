@@ -25,6 +25,7 @@ import {
   normalizePullRequests,
   parseGithubRepoFromRemote,
   parseTerminalChoiceMenu,
+  readLedgerIssues,
   resolvePreferredAgent,
   saveAttachmentsLocally,
   summarizePrChecks,
@@ -977,4 +978,141 @@ test('parseTerminalChoiceMenu preserves full antigravity Question stem, options,
   const plainDetails = extractTerminalQuestionDetails(plainProse)
   assert.equal(plainDetails.choiceMenu, undefined)
   assert.ok(plainDetails.question.includes('1. 默认关闭 Skill 提单'))
+})
+
+test('mergeBoardItems distinguishes conflict-group queue waiting from explicit dependency waiting', () => {
+  const merged = mergeBoardItems({
+    agentQuestions: [],
+    ledgerRows: [
+      {
+        node_id: 'n1',
+        repository: 'owner/repo',
+        issue_number: 55,
+        url: 'https://github.com/owner/repo/issues/55',
+        title: '启动器入口改造 A',
+        created_at: '2026-12-11T01:00:00Z',
+        issue_updated_at: '2026-12-11T01:05:00Z',
+        status: 'pr-open',
+        attempts: 1,
+        summary: null,
+        depends_on: '[]',
+        conflict_groups: '["launcher-settings"]',
+        pr_url: 'https://github.com/owner/repo/pull/64',
+        merged_at: null,
+        attempt_status: 'pr-open',
+        attempt_summary: null
+      },
+      {
+        node_id: 'n2',
+        repository: 'owner/repo',
+        issue_number: 56,
+        url: 'https://github.com/owner/repo/issues/56',
+        title: '启动器入口改造 B',
+        created_at: '2026-12-11T01:01:00Z',
+        issue_updated_at: '2026-12-11T01:02:00Z',
+        status: 'queued',
+        attempts: 0,
+        summary: null,
+        depends_on: '[]',
+        conflict_groups: '["launcher-settings"]',
+        pr_url: null,
+        merged_at: null,
+        attempt_status: null,
+        attempt_summary: null
+      },
+      {
+        node_id: 'n3',
+        repository: 'owner/repo',
+        issue_number: 57,
+        url: 'https://github.com/owner/repo/issues/57',
+        title: '依赖 55 的后续任务',
+        created_at: '2026-12-11T01:02:00Z',
+        issue_updated_at: '2026-12-11T01:03:00Z',
+        status: 'queued',
+        attempts: 0,
+        summary: null,
+        depends_on: '[55]',
+        conflict_groups: '[]',
+        pr_url: null,
+        merged_at: null,
+        attempt_status: null,
+        attempt_summary: null
+      }
+    ],
+    githubIssues: []
+  })
+
+  const byNum = new Map(merged.inProgress.map((item) => [item.issueNumber, item]))
+  assert.deepEqual(byNum.get(55)?.conflictGroups, ['launcher-settings'])
+  assert.equal(byNum.get(55)?.waitingOnGroups, undefined)
+
+  assert.deepEqual(byNum.get(56)?.conflictGroups, ['launcher-settings'])
+  assert.deepEqual(byNum.get(56)?.waitingOnGroups, { 'launcher-settings': [55] })
+  assert.equal(byNum.get(56)?.waitingOn, undefined)
+  assert.ok(
+    byNum.get(56)?.statusLabel.includes('launcher-sett') ||
+      byNum.get(56)?.statusLabel.includes('同组排队') ||
+      byNum.get(56)?.statusLabel.includes('Group queue')
+  )
+
+  assert.deepEqual(byNum.get(57)?.waitingOn, [55])
+  assert.ok(byNum.get(57)?.statusLabel.includes('#55'))
+})
+
+test('readLedgerIssues falls back gracefully when reading legacy v5 SQLite without conflict_groups column', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-fallback-test-'))
+  try {
+    const dbPath = join(dir, 'state.sqlite3')
+    writeFileSync(dbPath, 'placeholder', 'utf8')
+    const queries: string[] = []
+    const rows = await readLedgerIssues(dbPath, async (_cmd, args) => {
+      const sql = args[args.length - 1] ?? ''
+      queries.push(sql)
+      if (sql.includes('i.conflict_groups')) {
+        return { stdout: '', stderr: 'Parse error: no such column: i.conflict_groups', exitCode: 1 }
+      }
+      return {
+        stdout: JSON.stringify([
+          {
+            node_id: 'legacy-1',
+            repository: 'owner/repo',
+            issue_number: 7,
+            url: 'https://github.com/owner/repo/issues/7',
+            title: 'Legacy v5 issue',
+            created_at: '2026-12-11T00:00:00Z',
+            issue_updated_at: '2026-12-11T00:00:00Z',
+            status: 'queued',
+            attempts: 0,
+            summary: null,
+            depends_on: '[3]',
+            pr_url: null,
+            merged_at: null,
+            attempt_status: null,
+            attempt_summary: null
+          }
+        ]),
+        stderr: '',
+        exitCode: 0
+      }
+    })
+
+    assert.equal(queries.length, 2)
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]?.issue_number, 7)
+    assert.equal(rows[0]?.depends_on, '[3]')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('buildHandoffPrompt instructs checking open issues for overlapping hotspot conflict groups', () => {
+  const prompt = buildHandoffPrompt({
+    repoPath: '/Users/demo/project',
+    repository: 'owner/repo',
+    kind: 'feature',
+    title: '新增启动器快捷键设置',
+    autopilotInstalled: true
+  })
+  assert.equal(prompt.includes('Conflict Group'), true)
+  assert.equal(prompt.includes('Depends on'), true)
 })

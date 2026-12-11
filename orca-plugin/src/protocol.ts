@@ -107,6 +107,9 @@ export type InProgressItem = {
   url: string
   prUrl?: string | null
   statusLabel: string
+  conflictGroups?: string[]
+  waitingOn?: number[]
+  waitingOnGroups?: Record<string, number[]>
   updatedAt: string
 }
 

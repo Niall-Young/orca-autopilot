@@ -20,7 +20,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 CONFIG_VERSIONS = {2, 3}
-LEDGER_VERSION = 5
+LEDGER_VERSION = 6
 REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 RECEIPT = re.compile(r"(?m)^[ \t]*AUTOPILOT_RESULT: (\{[^\r\n]+\})[ \t]*$")
@@ -31,10 +31,24 @@ BRANCH_SYNC_META_PREFIX = "branch_sync:"
 DEPENDENCY_LINE = re.compile(
     r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(?:blocked[\s_-]*by|depends[\s_-]*on|前置依赖|依赖|阻塞于)(?:\*\*)?\s*[:：]\s*(.+)$"
 )
+CONFLICT_GROUP_LINE = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(?:conflict[\s_-]*groups?|scopes?|冲突分组|冲突组|作用域|串行分组|串行组)(?:\*\*)?\s*[:：]\s*(.+)$"
+)
+CONFLICT_GROUP_LABEL = re.compile(
+    r"(?i)^(?:conflict[-_]?groups?|conflict|scopes?|group)\s*:\s*(.+)$"
+)
+CONFLICT_GROUP_SPLIT = re.compile(r"[,，、]+")
+CONFLICT_GROUP_TRAILING_NOTE = re.compile(r"\s*(?:\([^()]*\)|（[^（）]*）)\s*$")
+CONFLICT_GROUP_TOKEN = re.compile(
+    r"^[a-z0-9\u4e00-\u9fff](?:[a-z0-9\u4e00-\u9fff._/-]{0,62}[a-z0-9\u4e00-\u9fff])?$"
+)
+CONFLICT_GROUP_PLACEHOLDERS = {"none", "null", "n/a", "na", "nil", "tbd", "无", "暂无", "待确认"}
+FENCED_CODE_BLOCK = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
 ISSUE_REF = re.compile(r"(?:#|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/)(\d+)\b")
 CHILD_STATES = {"succeeded", "ready-for-review", "needs-human", "blocked", "failed"}
 STOPPED_STATES = {"ready-for-review", "pr-open", "merged", "needs-human", "blocked", "failed", "discarded"}
 RESOLVED_DEPENDENCY_STATES = {"accepted", "merged"}
+CONFLICT_GROUP_ACTIVE_STATES = {"claimed", "running", "ready-for-review", "pr-open"}
 PRUNABLE_ATTEMPT_STATES = {"failed", "discarded", "rejected"}
 PROTECTED_ISSUE_STATES = {"claimed", "running", "ready-for-review", "pr-open", "needs-human"}
 PUBLICATION_MODES = {"auto-merge", "pr-only", "never"}
@@ -243,6 +257,75 @@ def normalize_depends_on(value: Any) -> list[int]:
     return sorted(result)
 
 
+def _strip_fenced_code_blocks(text: str) -> str:
+    return FENCED_CODE_BLOCK.sub("", text)
+
+
+def _normalize_conflict_group_token(raw: str) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    token = raw.strip()
+    if not token:
+        return None
+    while True:
+        updated = CONFLICT_GROUP_TRAILING_NOTE.sub("", token).strip()
+        updated = updated.strip("`'\"“”‘’[]<>")
+        updated = updated.strip()
+        if updated == token:
+            break
+        token = updated
+    token = token.lower()
+    if not token or token in CONFLICT_GROUP_PLACEHOLDERS:
+        return None
+    if ".." in token or "//" in token:
+        return None
+    if not CONFLICT_GROUP_TOKEN.fullmatch(token):
+        return None
+    return token
+
+
+def parse_issue_conflict_groups(body: str, labels: list[Any] | None = None) -> list[str]:
+    found: set[str] = set()
+    if isinstance(body, str) and body:
+        cleaned_body = _strip_fenced_code_blocks(body)
+        for match in CONFLICT_GROUP_LINE.finditer(cleaned_body):
+            segment = match.group(1)
+            for part in CONFLICT_GROUP_SPLIT.split(segment):
+                token = _normalize_conflict_group_token(part)
+                if token:
+                    found.add(token)
+    if isinstance(labels, list):
+        for item in labels:
+            name = item.get("name", "") if isinstance(item, dict) else item
+            if not isinstance(name, str) or not name:
+                continue
+            match = CONFLICT_GROUP_LABEL.fullmatch(name.strip())
+            if not match:
+                continue
+            for part in CONFLICT_GROUP_SPLIT.split(match.group(1)):
+                token = _normalize_conflict_group_token(part)
+                if token:
+                    found.add(token)
+    return sorted(found)
+
+
+def normalize_conflict_groups(value: Any) -> list[str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(value, list):
+        return []
+    result: set[str] = set()
+    for item in value:
+        if isinstance(item, str):
+            token = _normalize_conflict_group_token(item)
+            if token:
+                result.add(token)
+    return sorted(result)
+
+
 def find_dependency_cycle(start: int, graph: dict[int, list[int]]) -> list[int] | None:
     path: list[int] = []
     index: dict[int, int] = {}
@@ -323,7 +406,8 @@ class Ledger:
               url TEXT NOT NULL UNIQUE, title TEXT NOT NULL, created_at TEXT NOT NULL,
               issue_updated_at TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
               lease_started_at TEXT, lease_owner TEXT, pid INTEGER, summary TEXT,
-              returncode INTEGER, log_path TEXT, depends_on TEXT NOT NULL DEFAULT '[]'
+              returncode INTEGER, log_path TEXT, depends_on TEXT NOT NULL DEFAULT '[]',
+              conflict_groups TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TABLE IF NOT EXISTS events (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -351,21 +435,29 @@ class Ledger:
             self._migrate_v2()
             self._migrate_v3()
             self._migrate_v4()
+            self._migrate_v5()
             self.connection.execute("UPDATE metadata SET value=? WHERE key='schema_version'",
                                     (str(LEDGER_VERSION),))
         elif row[0] == "2":
             self._migrate_v2()
             self._migrate_v3()
             self._migrate_v4()
+            self._migrate_v5()
             self.connection.execute("UPDATE metadata SET value=? WHERE key='schema_version'",
                                     (str(LEDGER_VERSION),))
         elif row[0] == "3":
             self._migrate_v3()
             self._migrate_v4()
+            self._migrate_v5()
             self.connection.execute("UPDATE metadata SET value=? WHERE key='schema_version'",
                                     (str(LEDGER_VERSION),))
         elif row[0] == "4":
             self._migrate_v4()
+            self._migrate_v5()
+            self.connection.execute("UPDATE metadata SET value=? WHERE key='schema_version'",
+                                    (str(LEDGER_VERSION),))
+        elif row[0] == "5":
+            self._migrate_v5()
             self.connection.execute("UPDATE metadata SET value=? WHERE key='schema_version'",
                                     (str(LEDGER_VERSION),))
         elif row[0] != str(LEDGER_VERSION):
@@ -405,6 +497,13 @@ class Ledger:
         for name in ("pr_url", "merged_at"):
             if name not in attempt_columns:
                 self.connection.execute(f"ALTER TABLE attempts ADD COLUMN {name} TEXT")
+
+    def _migrate_v5(self) -> None:
+        issue_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(issues)")}
+        if "conflict_groups" not in issue_columns:
+            self.connection.execute(
+                "ALTER TABLE issues ADD COLUMN conflict_groups TEXT NOT NULL DEFAULT '[]'"
+            )
 
     def metadata(self, key: str) -> str | None:
         row = self.connection.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
@@ -460,32 +559,42 @@ class Ledger:
             if "depends_on" in issue
             else parse_issue_dependencies(str(issue.get("body", "")), issue.get("repository"))
         )
+        conflict_groups = normalize_conflict_groups(
+            issue.get("conflict_groups")
+            if "conflict_groups" in issue
+            else parse_issue_conflict_groups(str(issue.get("body", "")), labels=issue.get("labels"))
+        )
         depends_json = json.dumps(depends_on, separators=(",", ":"))
+        conflict_groups_json = json.dumps(conflict_groups, ensure_ascii=False, separators=(",", ":"))
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             cursor = self.connection.execute(
                 """INSERT OR IGNORE INTO issues
                    (node_id, repository, issue_number, url, title, created_at, issue_updated_at,
-                    status, depends_on)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)""",
+                    status, depends_on, conflict_groups)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
                 (issue["id"], issue["repository"], issue["number"], issue["url"], issue.get("title", ""),
-                 issue["createdAt"], issue["updatedAt"], depends_json),
+                 issue["createdAt"], issue["updatedAt"], depends_json, conflict_groups_json),
             )
             if cursor.rowcount:
-                self._event(issue["id"], "discovered", {"url": issue["url"], "depends_on": depends_on})
+                self._event(
+                    issue["id"],
+                    "discovered",
+                    {"url": issue["url"], "depends_on": depends_on, "conflict_groups": conflict_groups},
+                )
             else:
                 self.connection.execute(
-                    """UPDATE issues SET depends_on=?
+                    """UPDATE issues SET depends_on=?, conflict_groups=?
                        WHERE node_id=? AND status IN ('queued', 'retry-pending', 'failed')""",
-                    (depends_json, issue["id"]),
+                    (depends_json, conflict_groups_json, issue["id"]),
                 )
                 cursor = self.connection.execute(
                     """UPDATE issues SET status='retry-pending', title=?, issue_updated_at=?,
-                       depends_on=?, lease_started_at=NULL, lease_owner=NULL, pid=NULL, summary=NULL,
-                       returncode=NULL, log_path=NULL
+                       depends_on=?, conflict_groups=?, lease_started_at=NULL, lease_owner=NULL,
+                       pid=NULL, summary=NULL, returncode=NULL, log_path=NULL
                        WHERE node_id=? AND status='failed' AND attempts < ?""",
-                    (issue.get("title", ""), issue["updatedAt"], depends_json, issue["id"],
-                     self.max_attempts),
+                    (issue.get("title", ""), issue["updatedAt"], depends_json, conflict_groups_json,
+                     issue["id"], self.max_attempts),
                 )
                 if cursor.rowcount:
                     self._event(issue["id"], "automatic_retry_queued", {
@@ -570,13 +679,21 @@ class Ledger:
                 self.connection.execute("COMMIT")
                 return []
             repo_cache: dict[str, tuple[dict[int, str], dict[int, list[int]]]] = {}
+            occupied_groups: set[tuple[str, str]] = set()
+            for active_row in self.connection.execute(
+                """SELECT repository, conflict_groups FROM issues
+                   WHERE status IN ('claimed', 'running', 'ready-for-review', 'pr-open')"""
+            ).fetchall():
+                active_repo = str(active_row["repository"])
+                for group in normalize_conflict_groups(active_row["conflict_groups"]):
+                    occupied_groups.add((active_repo, group))
             chosen: list[sqlite3.Row] = []
             for row in candidates:
                 if len(chosen) >= available:
                     break
+                repo = str(row["repository"])
                 deps = normalize_depends_on(row["depends_on"])
                 if deps:
-                    repo = str(row["repository"])
                     if repo not in repo_cache:
                         repo_cache[repo] = self._repository_graph(repo)
                     statuses, graph = repo_cache[repo]
@@ -599,7 +716,12 @@ class Ledger:
                             unmet.append(dep)
                     if unmet:
                         continue
+                groups = normalize_conflict_groups(row["conflict_groups"])
+                if groups and any((repo, group) in occupied_groups for group in groups):
+                    continue
                 chosen.append(row)
+                for group in groups:
+                    occupied_groups.add((repo, group))
             if not chosen:
                 self.connection.execute("COMMIT")
                 return []
@@ -622,6 +744,7 @@ class Ledger:
                 self._event(row["node_id"], "claimed", {"attempt": attempt})
                 value = dict(row)
                 value["depends_on"] = normalize_depends_on(row["depends_on"])
+                value["conflict_groups"] = normalize_conflict_groups(row["conflict_groups"])
                 value["attempt_number"] = attempt
                 claimed.append(value)
             self.connection.execute("COMMIT")
@@ -1087,20 +1210,44 @@ class Ledger:
             "SELECT * FROM issues ORDER BY created_at, issue_number"
         )]
         repo_statuses: dict[str, dict[int, str]] = {}
+        active_group_holders: dict[tuple[str, str], list[int]] = {}
         for issue in issues:
-            repo_statuses.setdefault(issue["repository"], {})[int(issue["issue_number"])] = str(issue["status"])
+            repo = str(issue["repository"])
+            num = int(issue["issue_number"])
+            status = str(issue["status"])
+            repo_statuses.setdefault(repo, {})[num] = status
+            if status in CONFLICT_GROUP_ACTIVE_STATES:
+                for group in normalize_conflict_groups(issue.get("conflict_groups")):
+                    active_group_holders.setdefault((repo, group), []).append(num)
         status_counts: dict[str, int] = {}
         waiting_on_dependencies = 0
+        waiting_on_conflict_groups = 0
         for issue in issues:
+            repo = str(issue["repository"])
+            num = int(issue["issue_number"])
             deps = normalize_depends_on(issue.get("depends_on"))
+            groups = normalize_conflict_groups(issue.get("conflict_groups"))
             issue["depends_on"] = deps
+            issue["conflict_groups"] = groups
             waiting = [
                 dep for dep in deps
-                if repo_statuses.get(issue["repository"], {}).get(dep) not in RESOLVED_DEPENDENCY_STATES
+                if repo_statuses.get(repo, {}).get(dep) not in RESOLVED_DEPENDENCY_STATES
             ] if issue["status"] in {"queued", "retry-pending"} and deps else []
             issue["waiting_on"] = waiting
             if waiting:
                 waiting_on_dependencies += 1
+            waiting_groups: dict[str, list[int]] = {}
+            if issue["status"] in {"queued", "retry-pending"} and groups:
+                for group in groups:
+                    holders = sorted({
+                        holder for holder in active_group_holders.get((repo, group), [])
+                        if holder != num
+                    })
+                    if holders:
+                        waiting_groups[group] = holders
+            issue["waiting_on_groups"] = waiting_groups
+            if waiting_groups:
+                waiting_on_conflict_groups += 1
             status_counts[issue["status"]] = status_counts.get(issue["status"], 0) + 1
             issue["attempt_history"] = [dict(row) for row in self.connection.execute(
                 "SELECT * FROM attempts WHERE node_id=? ORDER BY attempt_number", (issue["node_id"],)
@@ -1111,6 +1258,7 @@ class Ledger:
                 "total": len(issues),
                 "by_status": status_counts,
                 "waiting_on_dependencies": waiting_on_dependencies,
+                "waiting_on_conflict_groups": waiting_on_conflict_groups,
             },
             "branch_sync": self.all_branch_sync_states(),
             "issues": issues,
@@ -1512,6 +1660,9 @@ def list_issues(repository: dict[str, Any], login: str,
                 and (created_through is None or created <= created_through)):
             issue["repository"] = slug
             issue["depends_on"] = parse_issue_dependencies(str(issue.get("body", "")), slug)
+            issue["conflict_groups"] = parse_issue_conflict_groups(
+                str(issue.get("body", "")), labels=issue.get("labels")
+            )
             eligible.append(issue)
     return eligible
 

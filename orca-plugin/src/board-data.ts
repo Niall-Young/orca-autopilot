@@ -130,6 +130,8 @@ export type LedgerIssueRow = {
   status: string
   attempts: number
   summary: string | null
+  depends_on?: string | number[] | null
+  conflict_groups?: string | string[] | null
   pr_url: string | null
   merged_at: string | null
   attempt_status: string | null
@@ -709,8 +711,8 @@ export function buildHandoffPrompt(params: {
         ? `1. Verificá \`gh auth status\`, inspeccioná el código/tests relevantes y completá contexto, alcance, criterios de aceptación y verificación.`
         : `1. Check \`gh auth status\`, inspect relevant code/tests, and fill context, scope, acceptance criteria, and verification.`,
       isEs
-        ? `2. Buscá Issues abiertos/cerrados para evitar duplicados.`
-        : `2. Search open/closed Issues to avoid duplicates.`,
+        ? `2. Buscá Issues abiertos/cerrados para evitar duplicados; si hay Issues abiertos tocando los mismos archivos de entrada compartidos (rutas, configuración, i18n, launcher), declará \`Conflict Group: <grupo>\` (o \`Depends on: #N\` si hay dependencia funcional) en las referencias.`
+        : `2. Search open/closed Issues to avoid duplicates; if open Issues touch the same shared hotspot entry files (routes, settings registry, i18n tables, launcher), declare a matching \`Conflict Group: <group>\` (or \`Depends on: #N\` when strictly sequential) in References.`,
       isEs
         ? `3. Redactá el título y cuerpo en **español** con prefijo estándar (\`[Feature]\` / \`[Bug]\` / \`[Refactor]\` / \`[Research]\`).`
         : `3. Write the title and body in **English** with standard prefix (\`[Feature]\` / \`[Bug]\` / \`[Refactor]\` / \`[Research]\`).`,
@@ -787,7 +789,7 @@ export function buildHandoffPrompt(params: {
     '',
     `## 执行要求`,
     `1. 检查 \`gh auth status\` 与仓库元信息，阅读相关代码、配置与测试，基于已验证事实补全「仓库上下文」「任务范围」「不在范围内」「验收标准」「验证方式」。`,
-    `2. 检索 open 与 closed Issue 避免重复；如发现高置信度重复或安全漏洞，按 Skill 规则停止并说明。`,
+    `2. 检索 open 与 closed Issue 避免重复，并检查未关闭 Issue 的「仓库上下文」路径；若与现有待处理/进行中 Issue 修改明显重叠的公共热点入口文件（如共享启动器、全局路由、设置总表、多语言总表），在「参考信息」中补充一致的 \`Conflict Group: <分组名>\`（或存在功能先后依赖时写 \`Depends on: #N\`）；如发现高置信度重复或安全漏洞，按 Skill 规则停止并说明。`,
     `3. 使用中文标题并带标准前缀（\`[Feature]\` / \`[Bug]\` / \`[Refactor]\` / \`[Research]\`），严格套用对应模板并通过可执行性门禁。`,
     params.autopilotInstalled
       ? `4. 当前仓库已启用 Autopilot：请务必附带 \`agent-ready\` 标签（如标签缺失可先创建），并通过 stdin 或临时文件调用 \`gh issue create\` 提交。`
@@ -798,12 +800,11 @@ export function buildHandoffPrompt(params: {
   return lines.join('\n')
 }
 
-export async function readLedgerIssues(
-  dbPath: string,
-  runner: CommandRunner = defaultRunner
-): Promise<LedgerIssueRow[]> {
-  if (!existsSync(dbPath)) return []
-  const query = `
+function buildLedgerIssuesQuery(options: { includeDependsOn: boolean; includeConflictGroups: boolean }): string {
+  const extraCols: string[] = []
+  if (options.includeDependsOn) extraCols.push('      i.depends_on,')
+  if (options.includeConflictGroups) extraCols.push('      i.conflict_groups,')
+  return `
     SELECT
       i.node_id,
       i.repository,
@@ -815,6 +816,7 @@ export async function readLedgerIssues(
       i.status,
       i.attempts,
       i.summary,
+${extraCols.join('\n')}
       a.pr_url,
       a.merged_at,
       a.status AS attempt_status,
@@ -831,14 +833,25 @@ export async function readLedgerIssues(
     ORDER BY i.issue_updated_at DESC
     LIMIT 60;
   `
+}
+
+async function queryLedgerRowsWithFallback(
+  dbPath: string,
+  query: string,
+  runner: CommandRunner
+): Promise<{ rows: LedgerIssueRow[] | null; missingColumn: boolean }> {
   const res = await runner('sqlite3', ['-readonly', '-json', dbPath, query])
   if (res.exitCode === 0 && res.stdout.trim()) {
     try {
       const parsed = JSON.parse(res.stdout)
-      return Array.isArray(parsed) ? (parsed as LedgerIssueRow[]) : []
+      return { rows: Array.isArray(parsed) ? (parsed as LedgerIssueRow[]) : [], missingColumn: false }
     } catch {
       // fall through to Python sqlite3 fallback
     }
+  }
+  const sqliteMissingCol = res.exitCode !== 0 && /no such column/i.test(res.stderr)
+  if (sqliteMissingCol) {
+    return { rows: null, missingColumn: true }
   }
   if (process.platform === 'win32') {
     const pyScript = [
@@ -854,11 +867,36 @@ export async function readLedgerIssues(
     if (pyRes.exitCode === 0 && pyRes.stdout.trim()) {
       try {
         const parsed = JSON.parse(pyRes.stdout)
-        return Array.isArray(parsed) ? (parsed as LedgerIssueRow[]) : []
+        return { rows: Array.isArray(parsed) ? (parsed as LedgerIssueRow[]) : [], missingColumn: false }
       } catch {
-        return []
+        return { rows: [], missingColumn: false }
       }
     }
+    if (pyRes.exitCode !== 0 && /no such column/i.test(pyRes.stderr)) {
+      return { rows: null, missingColumn: true }
+    }
+  }
+  return { rows: [], missingColumn: false }
+}
+
+export async function readLedgerIssues(
+  dbPath: string,
+  runner: CommandRunner = defaultRunner
+): Promise<LedgerIssueRow[]> {
+  if (!existsSync(dbPath)) return []
+  const variants = [
+    { includeDependsOn: true, includeConflictGroups: true },
+    { includeDependsOn: true, includeConflictGroups: false },
+    { includeDependsOn: false, includeConflictGroups: false }
+  ]
+  for (const variant of variants) {
+    const { rows, missingColumn } = await queryLedgerRowsWithFallback(
+      dbPath,
+      buildLedgerIssuesQuery(variant),
+      runner
+    )
+    if (rows !== null) return rows
+    if (!missingColumn) return []
   }
   return []
 }
@@ -2179,6 +2217,52 @@ export function humanizeCompletedSummary(summary: string | null): string {
   return cleaned.length > 180 ? `${cleaned.slice(0, 180)}…` : cleaned
 }
 
+function parseJsonNumberArray(raw: string | number[] | null | undefined): number[] {
+  let value: unknown = raw
+  if (typeof raw === 'string') {
+    try {
+      value = JSON.parse(raw)
+    } catch {
+      return []
+    }
+  }
+  if (!Array.isArray(value)) return []
+  const out = new Set<number>()
+  for (const item of value) {
+    if (typeof item === 'number' && Number.isInteger(item) && item > 0) {
+      out.add(item)
+    }
+  }
+  return Array.from(out).sort((a, b) => a - b)
+}
+
+function parseJsonStringArray(raw: string | string[] | null | undefined): string[] {
+  let value: unknown = raw
+  if (typeof raw === 'string') {
+    try {
+      value = JSON.parse(raw)
+    } catch {
+      return []
+    }
+  }
+  if (!Array.isArray(value)) return []
+  const out = new Set<string>()
+  for (const item of value) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim().toLowerCase()
+      if (trimmed) out.add(trimmed)
+    }
+  }
+  return Array.from(out).sort()
+}
+
+const CONFLICT_GROUP_ACTIVE_STATUSES = new Set(['claimed', 'running', 'ready-for-review', 'pr-open'])
+const RESOLVED_DEPENDENCY_STATUSES = new Set(['accepted', 'merged'])
+
+function shortenGroupLabel(group: string, maxLen = 14): string {
+  return group.length > maxLen ? `${group.slice(0, maxLen - 1)}…` : group
+}
+
 export function mergeBoardItems(params: {
   ledgerRows: LedgerIssueRow[]
   githubIssues: GithubIssueRow[]
@@ -2194,6 +2278,36 @@ export function mergeBoardItems(params: {
   const ghByNumber = new Map<number, GithubIssueRow>()
   for (const gh of params.githubIssues) {
     ghByNumber.set(gh.number, gh)
+  }
+
+  const repoStatuses = new Map<string, Map<number, string>>()
+  const activeGroupHolders = new Map<string, Map<string, Set<number>>>()
+  for (const row of params.ledgerRows) {
+    const repo = row.repository || ''
+    let statusMap = repoStatuses.get(repo)
+    if (!statusMap) {
+      statusMap = new Map<number, string>()
+      repoStatuses.set(repo, statusMap)
+    }
+    statusMap.set(row.issue_number, row.status)
+    if (CONFLICT_GROUP_ACTIVE_STATUSES.has(row.status)) {
+      const groups = parseJsonStringArray(row.conflict_groups)
+      if (groups.length > 0) {
+        let groupMap = activeGroupHolders.get(repo)
+        if (!groupMap) {
+          groupMap = new Map<string, Set<number>>()
+          activeGroupHolders.set(repo, groupMap)
+        }
+        for (const group of groups) {
+          let holders = groupMap.get(group)
+          if (!holders) {
+            holders = new Set<number>()
+            groupMap.set(group, holders)
+          }
+          holders.add(row.issue_number)
+        }
+      }
+    }
   }
 
   for (const row of params.ledgerRows) {
@@ -2245,16 +2359,69 @@ export function mergeBoardItems(params: {
       continue
     }
 
+    const repo = row.repository || ''
+    const deps = parseJsonNumberArray(row.depends_on)
+    const conflictGroups = parseJsonStringArray(row.conflict_groups)
+    const isWaitingState = status === 'queued' || status === 'retry-pending'
+    const waitingOn = isWaitingState
+      ? deps.filter((dep) => {
+          const depStatus = repoStatuses.get(repo)?.get(dep)
+          if (depStatus && RESOLVED_DEPENDENCY_STATUSES.has(depStatus)) return false
+          if (ghByNumber.get(dep)?.state === 'CLOSED') return false
+          return true
+        })
+      : []
+    const waitingOnGroups: Record<string, number[]> = {}
+    if (isWaitingState && conflictGroups.length > 0) {
+      const repoGroupMap = activeGroupHolders.get(repo)
+      for (const group of conflictGroups) {
+        const holders = Array.from(repoGroupMap?.get(group) ?? [])
+          .filter((num) => num !== row.issue_number)
+          .sort((a, b) => a - b)
+        if (holders.length > 0) {
+          waitingOnGroups[group] = holders
+        }
+      }
+    }
+    const waitingGroupEntries = Object.entries(waitingOnGroups)
+    let statusLabel: string
+    if (status === 'pr-open') {
+      statusLabel = pick({ es: 'Fusionando PR', en: 'Merging PR', zh: '收尾合并中' })
+    } else if (waitingOn.length > 0) {
+      const depTag =
+        waitingOn.length === 1 ? `#${waitingOn[0]}` : `#${waitingOn[0]}+${waitingOn.length - 1}`
+      statusLabel = pick({
+        es: `Esperando ${depTag}`,
+        en: `Waiting ${depTag}`,
+        zh: `等待依赖 ${depTag}`
+      })
+    } else if (waitingGroupEntries.length > 0) {
+      const [firstGroup] = waitingGroupEntries[0]
+      const groupTag =
+        waitingGroupEntries.length === 1
+          ? shortenGroupLabel(firstGroup)
+          : `${shortenGroupLabel(firstGroup, 10)}+${waitingGroupEntries.length - 1}`
+      statusLabel = pick({
+        es: `Cola grupo · ${groupTag}`,
+        en: `Group queue · ${groupTag}`,
+        zh: `同组排队 · ${groupTag}`
+      })
+    } else if (isWaitingState) {
+      statusLabel = pick({ es: 'En cola', en: 'Queued', zh: '排队中' })
+    } else {
+      statusLabel = pick({ es: 'En proceso', en: 'In progress', zh: '处理中' })
+    }
+
     inProgress.push({
       id: `issue-${row.issue_number}`,
       issueNumber: row.issue_number,
       title: row.title,
       url: row.url,
       prUrl: row.pr_url,
-      statusLabel:
-        status === 'pr-open'
-          ? pick({ es: 'Fusionando PR', en: 'Merging PR', zh: '收尾合并中' })
-          : pick({ es: 'En proceso', en: 'In progress', zh: '处理中' }),
+      statusLabel,
+      ...(conflictGroups.length > 0 ? { conflictGroups } : {}),
+      ...(waitingOn.length > 0 ? { waitingOn } : {}),
+      ...(waitingGroupEntries.length > 0 ? { waitingOnGroups } : {}),
       updatedAt: row.issue_updated_at
     })
   }
