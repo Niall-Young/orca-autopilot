@@ -32,6 +32,7 @@ import {
   looksLikeLocalAttentionNeeded,
   mergeBoardItems,
   normalizeComparablePath,
+  readAutopilotDaemonMetadata,
   readBranchSyncDaemonState,
   readLedgerIssues,
   readLocalDevLock,
@@ -593,7 +594,7 @@ export async function loadBoardSnapshot(
     installedAgents,
     autopilotRunning,
     rawBranchSync,
-    branchSyncDaemonState
+    daemonMeta
   ] = await Promise.all([
       autopilot ? readLedgerIssues(autopilot.dbPath, runner) : Promise.resolve([]),
       fetchGithubIssuesWithStatus(repoPath, runner),
@@ -603,13 +604,15 @@ export async function loadBoardSnapshot(
       detectAutopilotRunning(autopilot, runner),
       inspectLocalBranchSync(repoPath, runner),
       autopilot
-        ? readBranchSyncDaemonState(autopilot.dbPath, autopilot.repository || repository, runner)
-        : Promise.resolve(null)
+        ? readAutopilotDaemonMetadata(autopilot.dbPath, autopilot.repository || repository, runner)
+        : Promise.resolve({ branchSync: null, autoStash: null, batchCircuitBreaker: null })
     ])
+  const branchSyncDaemonState = daemonMeta.branchSync
   const branchSync: BranchSyncStatus | null = rawBranchSync
     ? { ...rawBranchSync, daemonState: branchSyncDaemonState }
     : branchSyncDaemonState &&
         (branchSyncDaemonState.status === 'resolving' ||
+          branchSyncDaemonState.status === 'sync-pr-open' ||
           branchSyncDaemonState.status === 'push-failed')
       ? {
           branch: branchSyncDaemonState.branch || 'main',
@@ -1548,6 +1551,8 @@ export async function loadBoardSnapshot(
     maxConcurrentWorkers: autopilot?.maxConcurrentWorkers,
     githubError: ghResult.error,
     branchSync,
+    autoStash: daemonMeta.autoStash,
+    batchCircuitBreaker: daemonMeta.batchCircuitBreaker,
     ledgerRows,
     githubIssues,
     nowMs: now

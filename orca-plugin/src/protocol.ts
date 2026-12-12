@@ -37,6 +37,24 @@ export type BranchSyncDaemonState = {
   updatedAt?: string | null
 }
 
+export type AutoStashDaemonState = {
+  status: string
+  branch?: string
+  stashLabel?: string
+  stashRef?: string
+  reason?: string | null
+  summary?: string | null
+  updatedAt?: string | null
+}
+
+export type BatchCircuitBreakerState = {
+  active: boolean
+  consecutiveFailures: number
+  threshold: number
+  trippedAt?: string | null
+  summary?: string | null
+}
+
 export type BranchSyncStatus = {
   branch: string
   ahead: number

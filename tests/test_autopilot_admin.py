@@ -24,12 +24,18 @@ class AutopilotAdminTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
+        self.env_patch = mock.patch.dict(os.environ, {
+            "GITHUB_ISSUE_AUTOPILOT_STATE_ROOT": str(self.root / "state"),
+            "GITHUB_ISSUE_AUTOPILOT_LAUNCH_AGENTS": str(self.root / "agents"),
+        })
+        self.env_patch.start()
         self.repo = self.root / "repo"
         self.repo.mkdir()
         subprocess.run(["git", "-C", str(self.repo), "init", "-b", "main"], check=True,
                        stdout=subprocess.PIPE)
 
     def tearDown(self) -> None:
+        self.env_patch.stop()
         self.temporary.cleanup()
 
     def test_paths_are_stable_and_repository_isolated(self) -> None:
@@ -665,6 +671,51 @@ class AutopilotAdminTests(unittest.TestCase):
         self.assertEqual({}, by_num[1]["waiting_on_groups"])
         self.assertEqual(["launcher-settings"], by_num[2]["conflict_groups"])
         self.assertEqual({"launcher-settings": [1]}, by_num[2]["waiting_on_groups"])
+
+    def test_precheck_detects_stale_coordinator_heartbeat_and_recovers_with_zero_tokens(self) -> None:
+        paths = ADMIN.build_paths("R_zombie")
+        config_path = Path(paths["config"])
+        db_path = Path(paths["database"])
+        runtime_watcher = Path(paths["runtime_watcher"])
+        runtime_watcher.parent.mkdir(parents=True, exist_ok=True)
+        runtime_watcher.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+        config = ADMIN.build_config(
+            self.repo, {"id": "R_zombie", "nameWithOwner": "owner/repo"}, "owner", "/bin/orca",
+            "agent-ready", paths, "codex", ["codex"],
+        )
+        config["scheduler"]["automation_id"] = "auto-zombie"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "INSERT INTO metadata VALUES ('coordinator_heartbeat', '2026-08-27T01:00:00+00:00');"
+        )
+        conn.close()
+
+        t_check = ADMIN.dt.datetime(2026, 8, 27, 1, 25, 0, tzinfo=ADMIN.dt.timezone.utc)
+        ready = {"result": {"runtime": {"state": "ready"}}}
+        repo_ok = {"result": {"repo": {"path": str(self.repo)}}}
+        zombie_list = {"result": {"terminals": [
+            {"title": "Issue Autopilot Coordinator", "connected": True, "handle": "t_zombie"}
+        ]}}
+        closed_ok = {"result": {"closed": True}}
+        created_ok = {"result": {"terminal": {"handle": "t_fresh"}}}
+
+        with mock.patch.object(ADMIN, "orca_json", side_effect=[
+            ready, repo_ok, zombie_list, closed_ok, created_ok,
+        ]) as orca_mock:
+            res = ADMIN.automation_precheck(config_path, at=t_check)
+
+        self.assertEqual("recovered-in-precheck", res["status"])
+        self.assertFalse(res["run_automation"])
+        self.assertEqual("t_fresh", res["terminal"])
+        self.assertGreaterEqual(res["stale_heartbeat_seconds"], 1500)
+        self.assertIn(
+            mock.call("/bin/orca", "terminal", "close", "--terminal", "t_zombie"),
+            orca_mock.call_args_list,
+        )
 
 
 if __name__ == "__main__":

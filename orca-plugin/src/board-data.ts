@@ -21,6 +21,8 @@ import type {
   AgentQuestionChoice,
   AgentQuestionChoiceMenu,
   AttachmentPayload,
+  AutoStashDaemonState,
+  BatchCircuitBreakerState,
   BoardSnapshot,
   BranchSyncDaemonState,
   BranchSyncStatus,
@@ -901,13 +903,21 @@ export async function readLedgerIssues(
   return []
 }
 
-export async function readBranchSyncDaemonState(
+export type AutopilotDaemonMetadata = {
+  branchSync: BranchSyncDaemonState | null
+  autoStash: AutoStashDaemonState | null
+  batchCircuitBreaker: BatchCircuitBreakerState | null
+}
+
+export async function readAutopilotDaemonMetadata(
   dbPath: string,
   repository: string | null,
   runner: CommandRunner = defaultRunner
-): Promise<BranchSyncDaemonState | null> {
-  if (!existsSync(dbPath)) return null
-  const query = `SELECT key, value FROM metadata WHERE key LIKE 'branch_sync:%';`
+): Promise<AutopilotDaemonMetadata> {
+  if (!existsSync(dbPath)) {
+    return { branchSync: null, autoStash: null, batchCircuitBreaker: null }
+  }
+  const query = `SELECT key, value FROM metadata WHERE key LIKE 'branch_sync:%' OR key LIKE 'auto_stash:%' OR key = 'batch_circuit_breaker';`
   let rows: Array<{ key?: string; value?: string }> = []
   const res = await runner('sqlite3', ['-readonly', '-json', dbPath, query], { timeoutMs: 3_000 })
   if (res.exitCode === 0 && res.stdout.trim()) {
@@ -918,29 +928,96 @@ export async function readBranchSyncDaemonState(
       rows = []
     }
   }
-  if (!rows.length) return null
-  const targetKey = repository ? `branch_sync:${repository}` : null
-  const matched =
-    (targetKey
-      ? rows.find((r) => typeof r.key === 'string' && r.key.toLowerCase() === targetKey.toLowerCase())
-      : null) ?? rows[0]
-  if (!matched?.value) return null
-  try {
-    const state = JSON.parse(matched.value) as Record<string, unknown>
-    if (!state || typeof state !== 'object' || typeof state.status !== 'string') return null
-    return {
-      status: state.status,
-      branch: typeof state.branch === 'string' ? state.branch : undefined,
-      ahead: typeof state.ahead === 'number' ? state.ahead : undefined,
-      behind: typeof state.behind === 'number' ? state.behind : undefined,
-      attempts: typeof state.attempts === 'number' ? state.attempts : undefined,
-      maxAttempts: typeof state.max_attempts === 'number' ? state.max_attempts : undefined,
-      summary: typeof state.summary === 'string' ? state.summary : null,
-      updatedAt: typeof state.updated_at === 'string' ? state.updated_at : null
-    }
-  } catch {
-    return null
+  if (!rows.length) {
+    return { branchSync: null, autoStash: null, batchCircuitBreaker: null }
   }
+
+  const pickRepoRow = (prefix: string) => {
+    const candidates = rows.filter((r) => typeof r.key === 'string' && r.key.startsWith(prefix))
+    if (!candidates.length) return null
+    const targetKey = repository ? `${prefix}${repository}` : null
+    return (
+      (targetKey
+        ? candidates.find(
+            (r) => typeof r.key === 'string' && r.key.toLowerCase() === targetKey.toLowerCase()
+          )
+        : null) ?? candidates[0]
+    )
+  }
+
+  let branchSync: BranchSyncDaemonState | null = null
+  const bsRow = pickRepoRow('branch_sync:')
+  if (bsRow?.value) {
+    try {
+      const state = JSON.parse(bsRow.value) as Record<string, unknown>
+      if (state && typeof state === 'object' && typeof state.status === 'string') {
+        branchSync = {
+          status: state.status,
+          branch: typeof state.branch === 'string' ? state.branch : undefined,
+          ahead: typeof state.ahead === 'number' ? state.ahead : undefined,
+          behind: typeof state.behind === 'number' ? state.behind : undefined,
+          attempts: typeof state.attempts === 'number' ? state.attempts : undefined,
+          maxAttempts: typeof state.max_attempts === 'number' ? state.max_attempts : undefined,
+          summary: typeof state.summary === 'string' ? state.summary : null,
+          updatedAt: typeof state.updated_at === 'string' ? state.updated_at : null
+        }
+      }
+    } catch {
+      branchSync = null
+    }
+  }
+
+  let autoStash: AutoStashDaemonState | null = null
+  const stashRow = pickRepoRow('auto_stash:')
+  if (stashRow?.value) {
+    try {
+      const state = JSON.parse(stashRow.value) as Record<string, unknown>
+      if (state && typeof state === 'object' && typeof state.status === 'string') {
+        autoStash = {
+          status: state.status,
+          branch: typeof state.branch === 'string' ? state.branch : undefined,
+          stashLabel: typeof state.stash_label === 'string' ? state.stash_label : undefined,
+          stashRef: typeof state.stash_ref === 'string' ? state.stash_ref : undefined,
+          reason: typeof state.reason === 'string' ? state.reason : null,
+          summary: typeof state.summary === 'string' ? state.summary : null,
+          updatedAt: typeof state.updated_at === 'string' ? state.updated_at : null
+        }
+      }
+    } catch {
+      autoStash = null
+    }
+  }
+
+  let batchCircuitBreaker: BatchCircuitBreakerState | null = null
+  const cbRow = rows.find((r) => r.key === 'batch_circuit_breaker')
+  if (cbRow?.value) {
+    try {
+      const state = JSON.parse(cbRow.value) as Record<string, unknown>
+      if (state && typeof state === 'object' && state.active === true) {
+        batchCircuitBreaker = {
+          active: true,
+          consecutiveFailures:
+            typeof state.consecutive_failures === 'number' ? state.consecutive_failures : 0,
+          threshold: typeof state.threshold === 'number' ? state.threshold : 3,
+          trippedAt: typeof state.tripped_at === 'string' ? state.tripped_at : null,
+          summary: typeof state.summary === 'string' ? state.summary : null
+        }
+      }
+    } catch {
+      batchCircuitBreaker = null
+    }
+  }
+
+  return { branchSync, autoStash, batchCircuitBreaker }
+}
+
+export async function readBranchSyncDaemonState(
+  dbPath: string,
+  repository: string | null,
+  runner: CommandRunner = defaultRunner
+): Promise<BranchSyncDaemonState | null> {
+  const meta = await readAutopilotDaemonMetadata(dbPath, repository, runner)
+  return meta.branchSync
 }
 
 export async function resolveGitRepository(
@@ -1222,13 +1299,59 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
+const REPO_PATH_CANDIDATE_RE =
+  /(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)(?![A-Za-z0-9_./-])/g
+
+export function inferRepoPathConflictGroups(
+  repoPath: string | null | undefined,
+  ...texts: Array<string | undefined | null>
+): string[] {
+  if (!repoPath || !existsSync(repoPath)) return []
+  const root = resolve(repoPath)
+  const combined = texts.filter(Boolean).join('\n')
+  if (!combined) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const match of combined.matchAll(REPO_PATH_CANDIDATE_RE)) {
+    const raw = (match[1] || '').replace(/^\/+|\/+$/g, '')
+    if (!raw || raw.startsWith('.') || raw.includes('..')) continue
+    const target = resolve(root, raw)
+    if (target === root || !target.startsWith(`${root}/`) && !target.startsWith(`${root}\\`)) {
+      continue
+    }
+    const rel = raw.replace(/\\/g, '/')
+    if (rel === '.git' || rel.startsWith('.git/')) continue
+    if (!existsSync(target)) continue
+    let isDir = false
+    try {
+      isDir = lstatSync(target).isDirectory()
+    } catch {
+      continue
+    }
+    const groupKey = (isDir ? rel : rel.includes('/') ? dirname(rel) : rel)
+      .replace(/\\/g, '/')
+      .toLowerCase()
+    if (groupKey && groupKey !== '.' && groupKey.length <= 64 && !seen.has(groupKey)) {
+      seen.add(groupKey)
+      out.push(groupKey)
+      if (out.length >= 4) break
+    }
+  }
+  return out
+}
+
 export function buildIssueBody(
   kind: IssueKind,
   title: string,
   details?: string,
   followUpOf?: number | null,
-  savedAttachments: SavedAttachment[] = []
+  savedAttachments: SavedAttachment[] = [],
+  conflictGroups: string[] = []
 ): string {
+  const normalizedGroups = Array.from(
+    new Set(conflictGroups.map((g) => g.trim().toLowerCase()).filter(Boolean))
+  )
+  const hasFollowUp = Boolean(followUpOf && Number.isInteger(followUpOf) && followUpOf > 0)
   const locale = getLocale()
   if (locale === 'es' || locale === 'en') {
     const isEs = locale === 'es'
@@ -1251,7 +1374,7 @@ export function buildIssueBody(
       isEs ? `## Resultado esperado` : `## Expected Behavior`,
       details && details.trim() ? details.trim() : title.trim()
     ]
-    if (followUpOf && Number.isInteger(followUpOf) && followUpOf > 0) {
+    if (hasFollowUp) {
       lines.push(
         '',
         isEs ? `## Contexto relacionado` : `## Related Issue`,
@@ -1259,6 +1382,15 @@ export function buildIssueBody(
           ? `Ajuste o seguimiento posterior de #${followUpOf}.`
           : `Follow-up adjustment to #${followUpOf}.`
       )
+    }
+    if (hasFollowUp || normalizedGroups.length > 0) {
+      lines.push('', isEs ? `## Metadatos de planificación` : `## Scheduling Metadata`)
+      if (hasFollowUp) {
+        lines.push(`- Depends on: #${followUpOf}`)
+      }
+      if (normalizedGroups.length > 0) {
+        lines.push(`- Conflict Group: ${normalizedGroups.join(', ')}`)
+      }
     }
     if (savedAttachments.length > 0) {
       lines.push(
@@ -1300,8 +1432,17 @@ export function buildIssueBody(
     `## 期望效果`,
     details && details.trim() ? details.trim() : title.trim()
   ]
-  if (followUpOf && Number.isInteger(followUpOf) && followUpOf > 0) {
+  if (hasFollowUp) {
     lines.push('', `## 关联说明`, `针对 #${followUpOf} 的后续调整/补充验收意见。`)
+  }
+  if (hasFollowUp || normalizedGroups.length > 0) {
+    lines.push('', `## 自动化调度元数据`)
+    if (hasFollowUp) {
+      lines.push(`- 前置依赖: #${followUpOf}`)
+    }
+    if (normalizedGroups.length > 0) {
+      lines.push(`- 冲突分组: ${normalizedGroups.join(', ')}`)
+    }
   }
   if (savedAttachments.length > 0) {
     lines.push('', `## 附件（本地截图与文件）`, `本地 AI 助手可直接读取以下路径查看截图或参考文件：`)
@@ -1333,6 +1474,57 @@ export async function createAgentReadyIssue(
       })
     )
   }
+
+  // Deduplicate accidental double-submissions of the exact same open agent-ready Issue
+  if (!input.attachments || input.attachments.length === 0) {
+    const openRes = await runner(
+      'gh',
+      [
+        'issue',
+        'list',
+        '--state',
+        'open',
+        '--label',
+        'agent-ready',
+        '--limit',
+        '20',
+        '--json',
+        'number,title,url'
+      ],
+      { cwd: input.repoPath, timeoutMs: 8_000 }
+    )
+    if (openRes.exitCode === 0 && openRes.stdout.trim()) {
+      try {
+        const openList = JSON.parse(openRes.stdout) as Array<{
+          number?: number
+          title?: string
+          url?: string
+        }>
+        const exact = Array.isArray(openList)
+          ? openList.find(
+              (item) =>
+                typeof item.title === 'string' &&
+                item.title.trim().toLowerCase() === title.toLowerCase() &&
+                typeof item.url === 'string' &&
+                item.url.length > 0
+            )
+          : undefined
+        if (exact && exact.url) {
+          return {
+            ok: true,
+            mode: 'direct',
+            issueNumber: typeof exact.number === 'number' ? exact.number : null,
+            url: exact.url,
+            title,
+            savedAttachments: []
+          }
+        }
+      } catch {
+        // ignore and proceed with creation
+      }
+    }
+  }
+
   const savedAttachments = saveAttachmentsLocally(input.repoPath, input.attachments)
 
   // Ensure agent-ready label exists (best-effort, ignore if already present)
@@ -1342,7 +1534,15 @@ export async function createAgentReadyIssue(
     { cwd: input.repoPath, timeoutMs: 10_000 }
   )
 
-  const body = buildIssueBody(input.kind, title, input.details, input.followUpOf, savedAttachments)
+  const conflictGroups = inferRepoPathConflictGroups(input.repoPath, title, input.details)
+  const body = buildIssueBody(
+    input.kind,
+    title,
+    input.details,
+    input.followUpOf,
+    savedAttachments,
+    conflictGroups
+  )
   const res = await runner(
     'gh',
     ['issue', 'create', '--title', title, '--body', body, '--label', 'agent-ready'],
@@ -1988,6 +2188,8 @@ export function buildSystemHealthAlerts(params: {
   maxConcurrentWorkers?: number | null
   githubError?: string | null
   branchSync?: BranchSyncStatus | null
+  autoStash?: AutoStashDaemonState | null
+  batchCircuitBreaker?: BatchCircuitBreakerState | null
   ledgerRows: readonly LedgerIssueRow[]
   githubIssues: readonly GithubIssueRow[]
   nowMs?: number
@@ -1996,9 +2198,60 @@ export function buildSystemHealthAlerts(params: {
   const nowIso = new Date(nowMs).toISOString()
   const alerts: Array<Extract<NeedsYouItem, { kind: 'system-alert' }>> = []
 
+  if (params.batchCircuitBreaker?.active) {
+    const cb = params.batchCircuitBreaker
+    alerts.push({
+      id: 'alert-batch-circuit-breaker',
+      kind: 'system-alert',
+      severity: 'error',
+      badge: pick({ es: 'Pausa preventiva', en: 'Circuit Breaker', zh: '连续失败熔断' }),
+      title: pick({
+        es: `Nuevas tareas en pausa tras ${cb.consecutiveFailures} fallos consecutivos`,
+        en: `Paused new tasks after ${cb.consecutiveFailures} consecutive failures`,
+        zh: `连续 ${cb.consecutiveFailures} 个任务失败，已自动暂停认领新任务以保护 Token`
+      }),
+      reason:
+        cb.summary?.trim() ||
+        pick({
+          es: 'Revisá los errores recientes y reintentá cualquier tarea para reanudar la cola automática.',
+          en: 'Inspect recent failures and retry an Issue to clear the circuit breaker and resume.',
+          zh: '为防止环境或全局故障持续空耗 Token，已暂停派发新任务。排查并点击任意任务「重试」即可自动恢复队列。'
+        }),
+      updatedAt: cb.trippedAt || nowIso,
+      canDismiss: true,
+      canOpenSettings: true
+    })
+  }
+
+  if (params.autoStash?.status === 'restore-conflict') {
+    const st = params.autoStash
+    const branchName = st.branch || 'main'
+    const refNote = st.stashRef ? ` (${st.stashRef})` : ''
+    alerts.push({
+      id: 'alert-auto-stash-conflict',
+      kind: 'system-alert',
+      severity: 'warning',
+      badge: pick({ es: 'Borrador guardado', en: 'Draft Stashed', zh: '本地草稿待恢复' }),
+      title: pick({
+        es: `Tus cambios previos sin confirmar en ${branchName} siguen guardados en git stash`,
+        en: `Your earlier uncommitted draft on ${branchName} is safely preserved in git stash`,
+        zh: `夜间自动合并已完成；你此前的本地草稿与最新 ${branchName} 有重叠，已安全保存在 git stash`
+      }),
+      reason:
+        st.summary?.trim() ||
+        pick({
+          es: `Ejecutá git stash pop${refNote} cuando quieras recuperar y combinar tu borrador.`,
+          en: `Run git stash pop${refNote} whenever you are ready to re-apply your draft.`,
+          zh: `你的未提交代码毫发无损，随时可执行 git stash pop${refNote} 恢复到本地工作区。`
+        }),
+      updatedAt: st.updatedAt || nowIso,
+      canDismiss: true
+    })
+  }
+
   const daemonBranchState = params.branchSync?.daemonState ?? null
-  if (daemonBranchState?.status === 'resolving') {
-    // Background daemon is actively resolving local branch divergence; avoid false manual alert.
+  if (daemonBranchState?.status === 'resolving' || daemonBranchState?.status === 'sync-pr-open') {
+    // Background daemon is actively resolving local branch divergence or merging sync PR; avoid false manual alert.
   } else if (daemonBranchState?.status === 'push-failed' && params.branchSync) {
     const sync = params.branchSync
     const detail = daemonBranchState.summary?.trim()
@@ -2256,7 +2509,13 @@ function parseJsonStringArray(raw: string | string[] | null | undefined): string
   return Array.from(out).sort()
 }
 
-const CONFLICT_GROUP_ACTIVE_STATUSES = new Set(['claimed', 'running', 'ready-for-review', 'pr-open'])
+const CONFLICT_GROUP_ACTIVE_STATUSES = new Set([
+  'claimed',
+  'running',
+  'ready-for-review',
+  'publish-pending',
+  'pr-open'
+])
 const RESOLVED_DEPENDENCY_STATUSES = new Set(['accepted', 'merged'])
 
 function shortenGroupLabel(group: string, maxLen = 14): string {
@@ -2385,7 +2644,13 @@ export function mergeBoardItems(params: {
     }
     const waitingGroupEntries = Object.entries(waitingOnGroups)
     let statusLabel: string
-    if (status === 'pr-open') {
+    if (status === 'publish-pending') {
+      statusLabel = pick({
+        es: 'Esperando red para PR',
+        en: 'Waiting network for PR',
+        zh: '等待网络恢复推送'
+      })
+    } else if (status === 'pr-open') {
       statusLabel = pick({ es: 'Fusionando PR', en: 'Merging PR', zh: '收尾合并中' })
     } else if (waitingOn.length > 0) {
       const depTag =

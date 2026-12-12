@@ -68,15 +68,14 @@
 
 #### 2. 无人值守 Autopilot 闭环
 
-- **隔离并发调度**：通过 Orca 原生 Automation 每 3 分钟无模型预检一次（仅协调器缺失时恢复），一次扫描全部符合策略的 open Issue（含启用前积压），最多 3 个任务在 Orca 子 worktree 中并发执行，不修改你当前的工作树。
-- **基线分支识别**：本地分支领先远端或无上游时自动传入 `--base-branch`。
-- **依赖图与冲突分组串行**：识别 `Blocked by: #1`、`Depends on: #1`、`前置依赖: #1` 等同仓显式依赖（前置未完成时等待，成环标记 `blocked`），并支持通过 `Conflict Group: <分组>` / `Scope: <分组>` / `冲突分组：<分组>`（逗号分隔多组）或 `conflict-group:<分组>` / `scope:<分组>` 标签声明共享热点作用域；同仓同分组同时最多 1 个活跃 Issue（`claimed`/`running`/`ready-for-review`/`pr-open`），不同分组或未分组任务仍按并发上限并行，并在 `autopilot_admin.py status`（`waiting_on_groups`）与 TUI 队列状态中清晰区分等待原因。
-- **超时保护**：运行中持续刷新心跳，超过 45 分钟硬超时或 15 分钟无输出心跳超时即回收 Dispatch 并归档 `.patch`。
-- **自动发布与合并**：默认 `publication: "auto-merge"`。Worker 完成实现、自测与独立 Reviewer 复核后，协调器确定性执行 `pre_merge_commands`、push、建 PR、轮询 CI 与合并状态。CI 通过后自动 squash 合并、关闭 Issue、清理 worktree。
-- **PR 冲突处理**：PR 出现冲突时先尝试无冲突合并最新基线，必要时在 `policy.max_conflict_resolutions`（默认 2 次）内派发解冲突 Worker 原地更新 PR。
-- **本地分支同步与分叉自愈**：`policy.auto_push_local_branch` 在 `auto-merge` 模式下默认开启（干净的本地已提交领先不会阻塞合并），`sync_local_branch`（默认 `true`）会双向同步本地分支：落后时快进拉齐、识别远端 squash merge 已覆盖的等价本地提交或无冲突分叉时自动 rebase 并快进推送、仅本地领先时快进推送；若仍存在真实文件冲突，守护进程在 `policy.max_branch_sync_resolutions`（默认 2 次）上限内自动派发隔离的分支分叉消解 Worker 在本地解冲突并跑通测试，再由宿主机原子更新基线分支并完成 `git fetch` 与非强制 `git push`，超限或推送被拒时停止重试并在账本与 TUI 明确告警。
-- **同步安全**：仅在工作区干净且无本地直改锁时快进推送或派发分叉消解，绝不强推。
-- **合并暂缓保护**：若本地直改锁活跃、基线分支有未提交改动/进行中的 Git 操作或正在自动消解基线分叉，则暂缓合并并记录原因。
+- **隔离并发调度与零 Token 自愈**：通过 Orca 原生 Automation 每 3 分钟无模型预检一次（检测协调器缺失或心跳超时卡死时直接在预检内零 Token 重启协调器），配合协调器进程单例文件锁、活跃任务期间自动防休眠（macOS `caffeinate`，队列清空即释放）与系统睡眠唤醒时钟跳变补偿，一次扫描全部符合策略的 open Issue（含启用前积压及在 GitHub 上重新打开的 Issue），最多 3 个任务在 Orca 子 worktree 中并发执行。
+- **单一主干基线锚定**：新子 worktree 始终锚定远端/仓库默认主干（如 `main` / `origin/main`），即使本地主工作区临时切到了实验分支也不会串分支。
+- **依赖图与冲突分组串行**：识别 `Blocked by: #1`、`Depends on: #1`、`前置依赖: #1` 等同仓显式依赖（前置未完成时等待，成环标记 `blocked`），支持通过 `Conflict Group: <分组>` / `Scope: <分组>` / `冲突分组：<分组>` 或 `conflict-group:<分组>` / `scope:<分组>` 标签声明共享热点作用域，并在未显式声明时自动从标题与正文中出现的真实仓库路径推断模块冲突分组（`/direct` 直达提单同样自动去重并注入路径分组）；同仓同分组同时最多 1 个活跃 Issue（`claimed`/`running`/`ready-for-review`/`publish-pending`/`pr-open`），不同分组或未分组任务仍按并发上限并行。
+- **超时与死循环防烧 Token**：运行中持续刷新心跳，内置工作树 Git 状态往复振荡检测（反复改回相同代码树提前止损）、无人值守自主决策约定与交互式停顿超时回收、带前次失败原因与 `.patch` 的有状态重试、完全相同失败立即熔断，以及跨任务连续失败全局熔断（`policy.max_consecutive_batch_failures`，默认 `3`）；超过硬超时或心跳超时即回收 Dispatch 并归档 `.patch`，同时通过原子文件回执兜底防止长日志截断导致已完成任务重复开发。
+- **断网容错、单飞合并队列与 CI 自愈**：默认 `publication: "auto-merge"`。派单前遇到瞬时断网自动退回队列不扣重试次数；本地验证通过后若推送/建 PR 遇到断网则记为 `publish-pending` 释放 Worker（零额外 Token），待网络恢复自动补推建 PR。合并阶段采用同仓单飞合并队列（每轮最多合并 1 个 PR、落后主干先拉齐验证、同仓最多 1 个解冲突 Worker 串行执行），支持 GitHub Actions 注册宽限期（`policy.ci_registration_grace_seconds`，默认 `90` 秒防秒合）与失败 Job 自动重跑 1 次（`policy.max_ci_reruns`，零 Token 抗偶发抖动），合并或放弃后自动清理全部历史重试 worktree。
+- **PR 冲突处理**：PR 出现冲突时先尝试无冲突合并最新基线，必要时在独立的 `policy.max_conflict_resolutions`（默认 2 次，不挤占开发重试额度）内串行派发解冲突 Worker 原地更新 PR。
+- **本地工作区自动收尾、分支同步与分叉自愈**：在 `auto-merge` 模式下且无活跃 `/local` 本地直改锁时，`policy.auto_clean_local_worktree`（默认开启）会自动处理本地主干未提交改动——通过校验的正常改动自动提交并同步推送到主干（若直推主干受分支保护拒绝，在 `policy.auto_sync_pr_on_protected_branch` 下自动推送同步分支并建 PR 合入），含冲突标记、敏感文件或未通过校验的半成品草稿则自动 `git stash` 安全暂存并在夜间队列清空后自动恢复（有冲突时保留在 `git stash list` 并在看板提醒）。`policy.auto_push_local_branch` 与 `sync_local_branch`（默认 `true`）双向零 Token 同步本地与远端主干，遇到真实文件分叉冲突时在 `policy.max_branch_sync_resolutions`（默认 2 次）内派发隔离分叉消解 Worker 本地解冲突并验证后非强制推送，绝不强推。
+- **合并暂缓保护**：若 `/local` 本地直改锁活跃、基线分支有进行中的 Git 操作或正在自动消解基线分叉，则暂缓合并并记录原因。
 - **轻量模式与发布策略**：`--worker-mode lite` 或 TUI `/lite` 跳过独立 Reviewer 与账本仪式以节省 Token；`pr-only` 只建 PR，`never` 停在 `ready-for-review` 等人工验收。
 - **幂等账本**：SQLite schema v6（自动无损迁移旧账本）以不可变 Issue node ID 防止重复派单，记录依赖、冲突分组、所选 Agent、Orca Task/Dispatch/worktree、分支、base/head SHA、PR、合并时间、心跳与失败 `.patch`。
 - **重试与熔断**：未完成的 `failed` attempt 默认最多自动重试至总计 2 次，失败则熔断为 `needs-human` 并保留 `.patch`。
@@ -223,7 +222,12 @@ $github-issue-repair https://github.com/owner/repo
 | `policy.worker_mode` | `standard` | `standard` 含独立 Reviewer；`lite` 单会话省 Token。 |
 | `policy.sync_local_branch` | `true` | 合并后零 Token 同步本地基线分支。 |
 | `policy.auto_push_local_branch` | `auto-merge` 下 `true` | 本地干净领先时快进推送，绝不强推。 |
-| `policy.max_conflict_resolutions` | `2` | 自动解冲突次数上限；`0` 关闭。 |
+| `policy.auto_clean_local_worktree` | `auto-merge` 下 `true` | 无本地直改锁时自动提交并同步正常未提交改动，半成品/敏感草稿自动暂存并在空闲后恢复。 |
+| `policy.transient_network_retry` | `auto-merge` 下 `true` | 瞬时断网自动回退认领或转入 `publish-pending` 零 Token 待网补推。 |
+| `policy.max_conflict_resolutions` | `2` | 自动解冲突次数上限（独立于开发尝试次数）；`0` 关闭。 |
+| `policy.ci_registration_grace_seconds` | `90` | 仓库含 GitHub Actions 时新建/更新 PR 等待检查注册的宽限秒数。 |
+| `policy.max_ci_reruns` | `auto-merge` 下 `1` | GitHub Actions 失败时零 Token 自动重跑失败 Job 的次数上限。 |
+| `policy.max_consecutive_batch_failures` | `3` | 连续不同 Issue 失败触发全局暂停认领的熔断阈值（重试任意任务自动解除）。 |
 | `policy.merge_method` | `squash` | `squash` / `merge` / `rebase`。 |
 
 ### 更新机制
@@ -344,15 +348,14 @@ Three coordinated layers:
 
 #### 2. Unattended Autopilot Loop
 
-- **Isolated concurrent dispatch**: a native Orca Automation prechecks every 3 minutes with zero model turns when healthy, records all eligible open Issues (including backlog created before activation), and runs up to 3 tasks concurrently in Orca child worktrees without touching your active checkout.
-- **Base branch detection**: passes `--base-branch` automatically when the local branch is ahead of upstream or untracked.
-- **Dependency graph & conflict-group serialization**: parses same-repo prerequisites (`Blocked by: #1`, `Depends on: #1`, `前置依赖: #1`), waits until dependencies are locally `merged`/`accepted` or `CLOSED` on GitHub, and flags cycles as `blocked`; also parses conflict-group / scope declarations (`Conflict Group: <group>`, `Scope: <group>`, `冲突分组：<group>`, comma-separated, or `conflict-group:<group>` / `scope:<group>` labels) so at most one Issue per group is active (`claimed`/`running`/`ready-for-review`/`pr-open`) in the same repository while unrelated groups and ungrouped Issues run in parallel, with distinct waiting reasons surfaced in `autopilot_admin.py status` (`waiting_on_groups`) and the TUI queue.
-- **Timeout recovery**: refreshes worker heartbeats continuously and stops/releases timed-out workers (default 45m hard timeout, 15m heartbeat timeout) while archiving diffs to `.patch`.
-- **Automated publication & merge**: defaults to `publication: "auto-merge"`. After implementation, self-testing, and independent review, the coordinator deterministically runs `pre_merge_commands`, pushes the branch, opens a PR, and monitors CI and mergeability. Once CI passes, it squash-merges, closes the Issue, and cleans up the worktree.
-- **PR conflict handling**: on PR conflicts, it first attempts a clean merge of the latest base branch, then queues a bounded conflict-resolution worker up to `policy.max_conflict_resolutions` (default `2`) that updates the existing PR branch in place.
-- **Bidirectional branch sync & divergence recovery**: with `policy.auto_push_local_branch` enabled by default in `auto-merge` mode (clean committed local commits ahead of `origin` do not block auto-merge), `sync_local_branch` (default `true`) performs zero-AI sync—fast-forwarding when behind, deterministically skipping squash-subsumed local commits or auto-rebasing and fast-forward pushing conflict-free diverged commits, and fast-forward pushing clean ahead local commits. When file conflicts remain, the daemon dispatches an isolated branch-divergence resolution worker up to `policy.max_branch_sync_resolutions` (default `2`) to resolve conflicts and run tests locally without sandbox GitHub network access, after which the host atomically updates the base branch and completes `git fetch` + non-force `git push`, stopping visibly in the ledger and TUI if retries are exhausted or push is rejected.
-- **Sync safety**: sync only fast-forward pushes or dispatches divergence resolution when the worktree is clean and no local direct-dev lock is active, and never force-pushes.
-- **Merge deferral guard**: merging is deferred with the reason recorded when a local direct-dev lock is active, a local base-branch divergence resolution is running, or the base branch has uncommitted changes or an in-progress Git operation.
+- **Isolated concurrent dispatch & zero-token self-healing**: a native Orca Automation prechecks every 3 minutes—restarting missing or stale-heartbeat zombie coordinators directly inside the Python precheck with zero LLM tokens—paired with a singleton coordinator file lock, automatic host sleep inhibition while tasks are active (`caffeinate` on macOS, released once idle), and system-sleep clock-jump lease compensation. Each scan records all eligible open Issues (including pre-activation backlog and Issues reopened on GitHub) and runs up to 3 tasks concurrently in Orca child worktrees.
+- **Canonical mainline pinning**: child worktrees always anchor to the canonical default base branch (such as `main` / `origin/main`), even if the local checkout was temporarily left on an experimental branch.
+- **Dependency graph & conflict-group serialization**: parses same-repo prerequisites (`Blocked by: #1`, `Depends on: #1`, `前置依赖: #1`), waits until dependencies are locally `merged`/`accepted` or `CLOSED` on GitHub, and flags cycles as `blocked`; parses explicit conflict-group / scope declarations (`Conflict Group: <group>`, `Scope: <group>`, `冲突分组：<group>`, or `conflict-group:<group>` / `scope:<group>` labels) and automatically infers module conflict groups from real repository paths mentioned in Issue titles/bodies when omitted (`/direct` submissions also deduplicate open titles and inject inferred path groups); at most one Issue per group is active (`claimed`/`running`/`ready-for-review`/`publish-pending`/`pr-open`) per repository while unrelated tasks run in parallel.
+- **Timeout & anti-loop token guards**: refreshes worker heartbeats continuously with built-in Git-tree edit-revert oscillation detection, unattended autonomous decision rules with fast interactive-wait settlement, stateful retry prompts carrying the prior attempt's failure summary and `.patch` path, immediate circuit-breaking on identical consecutive failures, and a global batch circuit breaker across consecutive failing Issues (`policy.max_consecutive_batch_failures`, default `3`), plus atomic file-backed receipts so truncated terminal transcripts never trigger duplicate re-development.
+- **Network-outage resilience, single-flight merge train & CI self-healing**: defaults to `publication: "auto-merge"`. Transient preflight network blips roll claims back to `queued` without burning attempts; locally verified runs hitting transient push/PR errors park as `publish-pending` (releasing the worker at zero token cost) and auto-publish once connectivity returns. Merging runs as a per-repository single-flight merge train (at most 1 merge per cycle, bringing behind branches up to date before merging, and serializing at most 1 conflict-resolution worker per repo), with a GitHub Actions registration grace window (`policy.ci_registration_grace_seconds`, default `90`s), one automatic `gh run rerun --failed` retry (`policy.max_ci_reruns`, zero tokens) for flaky checks, and cleanup of all historical attempt worktrees upon merge or discard.
+- **PR conflict handling**: on PR conflicts, it first attempts a clean merge of the latest base branch, then serially queues a bounded conflict-resolution worker up to `policy.max_conflict_resolutions` (default `2`, tracked separately from implementation attempts) that updates the existing PR branch in place.
+- **Automatic local worktree cleanup, branch sync & divergence recovery**: in `auto-merge` mode when no `/local` direct-dev lock is active, `policy.auto_clean_local_worktree` (enabled by default) reconciles uncommitted changes on the local base branch—automatically committing and syncing valid changes onto the mainline (falling back to an automated sync branch + PR under `policy.auto_sync_pr_on_protected_branch` when direct push is blocked by branch protection), or safely parking sensitive/conflicted/failing drafts via `git stash` and restoring them automatically once the queue drains (preserving any conflicting stash in `git stash list` with a console alert). `policy.auto_push_local_branch` and `sync_local_branch` (default `true`) perform bidirectional zero-token sync and bounded isolated divergence resolution up to `policy.max_branch_sync_resolutions` (default `2`), never force-pushing.
+- **Merge deferral guard**: merging is deferred with the reason recorded when a `/local` direct-dev lock is active, a local base-branch divergence resolution is running, or an in-progress Git operation is present.
 - **Lite mode & publication policies**: `--worker-mode lite` or TUI `/lite` skips the separate Reviewer and ledger ceremony to save tokens; `pr-only` stops after opening a PR, and `never` stops at `ready-for-review` for manual acceptance.
 - **Idempotent ledger**: SQLite schema v6 (migrating older ledgers losslessly) deduplicates immutable Issue node IDs and tracks dependencies, conflict groups, selected Agents, Orca Task/Dispatch/worktree IDs, branches, base/head SHAs, PRs, merge timestamps, heartbeats, and failure `.patch` archives.
 - **Retries & circuit-breaks**: unfinished `failed` attempts retry automatically up to 2 total attempts by default, then circuit-break to `needs-human` with the `.patch` preserved.
@@ -499,7 +502,12 @@ Configuration is written by `autopilot_admin.py install` and can be adjusted aft
 | `policy.worker_mode` | `standard` | `standard` includes an independent Reviewer; `lite` runs a single session to save tokens. |
 | `policy.sync_local_branch` | `true` | Sync the local base branch with zero AI tokens after merging. |
 | `policy.auto_push_local_branch` | `true` under `auto-merge` | Fast-forward push clean local commits ahead; never force-push. |
-| `policy.max_conflict_resolutions` | `2` | Maximum automatic conflict-resolution rounds; `0` disables. |
+| `policy.auto_clean_local_worktree` | `true` under `auto-merge` | Auto-commit and sync valid uncommitted changes on the base branch when unlocked, or safely stash broken/sensitive drafts and restore once idle. |
+| `policy.transient_network_retry` | `true` under `auto-merge` | Roll back claims or park locally verified runs as `publish-pending` on transient network outages with zero token waste. |
+| `policy.max_conflict_resolutions` | `2` | Maximum automatic conflict-resolution rounds (tracked separately from implementation attempts); `0` disables. |
+| `policy.ci_registration_grace_seconds` | `90` | Grace window (seconds) to wait for GitHub Actions check registration on newly opened/updated PRs. |
+| `policy.max_ci_reruns` | `1` under `auto-merge` | Maximum zero-token `gh run rerun --failed` retries for failed GitHub Actions checks. |
+| `policy.max_consecutive_batch_failures` | `3` | Consecutive distinct-Issue failures before pausing new claims (cleared automatically on manual retry). |
 | `policy.merge_method` | `squash` | `squash` / `merge` / `rebase`. |
 
 ### Update Mechanism

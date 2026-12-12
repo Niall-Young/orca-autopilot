@@ -12,6 +12,7 @@ import {
   hasHandoffCreatedIssue,
   inspectLocalBranchSync,
   mergeBoardItems,
+  readAutopilotDaemonMetadata,
   readLedgerIssues,
   readLocalDevLock,
   resolveGitRepository,
@@ -98,11 +99,29 @@ export default function activate(orca: OrcaWorkerApi) {
       return false
     })
 
-    const [ledgerRows, ghResult, branchSync] = await Promise.all([
+    const [ledgerRows, ghResult, rawBranchSync, daemonMeta] = await Promise.all([
       autopilot ? readLedgerIssues(autopilot.dbPath) : Promise.resolve([]),
       fetchGithubIssuesWithStatus(rootPath),
-      inspectLocalBranchSync(rootPath)
+      inspectLocalBranchSync(rootPath),
+      autopilot
+        ? readAutopilotDaemonMetadata(autopilot.dbPath, autopilot.repository || gitInfo.repository)
+        : Promise.resolve({ branchSync: null, autoStash: null, batchCircuitBreaker: null })
     ])
+    const branchSync = rawBranchSync
+      ? { ...rawBranchSync, daemonState: daemonMeta.branchSync }
+      : daemonMeta.branchSync &&
+          (daemonMeta.branchSync.status === 'resolving' ||
+            daemonMeta.branchSync.status === 'sync-pr-open' ||
+            daemonMeta.branchSync.status === 'push-failed')
+        ? {
+            branch: daemonMeta.branchSync.branch || 'main',
+            ahead: daemonMeta.branchSync.ahead ?? 0,
+            behind: daemonMeta.branchSync.behind ?? 0,
+            hasConflict: false,
+            dirty: false,
+            daemonState: daemonMeta.branchSync
+          }
+        : null
     const githubIssues = ghResult.issues
     const activeRepairRows = ledgerRows.filter(
       (r) => r.status === 'running' || r.status === 'claimed' || r.attempt_status === 'running'
@@ -229,6 +248,8 @@ export default function activate(orca: OrcaWorkerApi) {
       maxConcurrentWorkers: autopilot?.maxConcurrentWorkers,
       githubError: ghResult.error,
       branchSync,
+      autoStash: daemonMeta.autoStash,
+      batchCircuitBreaker: daemonMeta.batchCircuitBreaker,
       ledgerRows,
       githubIssues
     })

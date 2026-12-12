@@ -29,17 +29,69 @@ class AdminError(RuntimeError):
     pass
 
 
-def command(argv: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+TRANSIENT_ADMIN_NETWORK_PATTERNS = (
+    "eof",
+    "tls handshake timeout",
+    "i/o timeout",
+    "operation timed out",
+    "connection timed out",
+    "command timed out",
+    "could not resolve host",
+    "temporary failure in name resolution",
+    "connection reset",
+    "connection refused",
+    "network is unreachable",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+)
+
+
+def _is_transient_gh_error(stderr: str) -> bool:
+    lowered = (stderr or "").lower()
+    return any(token in lowered for token in TRANSIENT_ADMIN_NETWORK_PATTERNS)
+
+
+def command(
+    argv: list[str],
+    cwd: Path | None = None,
+    *,
+    timeout: float | None = 120.0,
+) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
+    environment.setdefault("GIT_TERMINAL_PROMPT", "0")
+    environment.setdefault("GH_PROMPT_DISABLED", "1")
+    environment.setdefault("GCM_INTERACTIVE", "never")
     is_github = Path(argv[0]).name == "gh"
     if is_github:
         environment.setdefault("GODEBUG", "http2client=0")
     attempts = 3 if is_github else 1
+    result: subprocess.CompletedProcess[str] | None = None
     for attempt in range(attempts):
-        result = subprocess.run(argv, cwd=cwd, env=environment, check=False, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if result.returncode == 0 or "EOF" not in result.stderr or attempt == attempts - 1:
+        try:
+            result = subprocess.run(
+                argv,
+                cwd=cwd,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out = exc.stdout if isinstance(exc.stdout, str) else ""
+            err = exc.stderr if isinstance(exc.stderr, str) else ""
+            msg = f"{err.strip()} (command timed out after {timeout}s)".strip()
+            result = subprocess.CompletedProcess(argv, 124, out, msg)
+        if result.returncode == 0 or not _is_transient_gh_error(result.stderr) or attempt == attempts - 1:
             return result
+    assert result is not None
     return result
 
 
@@ -198,7 +250,8 @@ def ledger_summary(path: Path) -> dict[str, Any]:
             "SELECT node_id, issue_number, url, status, attempts FROM issues ORDER BY issue_number"
         )]
         unresolved_statuses = {
-            "queued", "claimed", "running", "retry-pending", "ready-for-review", "pr-open", "needs-human"
+            "queued", "claimed", "running", "retry-pending",
+            "ready-for-review", "publish-pending", "pr-open", "needs-human",
         }
         unresolved = [item for item in issues if item["status"] in unresolved_statuses]
         artifact_blockers: list[dict[str, Any]] = []
@@ -272,6 +325,14 @@ def build_config(repo: Path, metadata: dict[str, Any], login: str, orca: str, la
                 if auto_push_local_branch is None
                 else bool(auto_push_local_branch)
             ),
+            "auto_clean_local_worktree": publication == "auto-merge",
+            "transient_network_retry": publication == "auto-merge",
+            "unattended_decisions": True,
+            "auto_sync_pr_on_protected_branch": publication == "auto-merge",
+            "ci_registration_grace_seconds": 90,
+            "ci_pending_timeout_seconds": 3600,
+            "max_ci_reruns": 1 if publication == "auto-merge" else 0,
+            "max_consecutive_batch_failures": 3,
             "max_branch_sync_resolutions": max(0, int(max_branch_sync_resolutions)),
             "worker_mode": worker_mode if worker_mode in {"standard", "lite"} else "standard",
             "max_risk": "medium",
@@ -505,7 +566,56 @@ def pause_missing_workspace(config: dict[str, Any], reason: str) -> dict[str, An
             "automation_id": identifier, "reason": reason, "state_preserved": True}
 
 
-def automation_precheck(config_path: Path) -> dict[str, Any]:
+def _parse_iso_utc(raw: str) -> dt.datetime | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def coordinator_heartbeat_stale(
+    config: dict[str, Any],
+    *,
+    at: dt.datetime | None = None,
+) -> tuple[bool, float | None]:
+    state_db_raw = config.get("state_db")
+    if not isinstance(state_db_raw, str) or not state_db_raw:
+        return False, None
+    db_path = Path(state_db_raw)
+    if not db_path.is_file():
+        return False, None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        row = conn.execute(
+            "SELECT value FROM metadata WHERE key='coordinator_heartbeat'"
+        ).fetchone()
+    except sqlite3.Error:
+        return False, None
+    finally:
+        if conn is not None:
+            conn.close()
+    if not row or not isinstance(row[0], str):
+        return False, None
+    hb_dt = _parse_iso_utc(row[0])
+    if hb_dt is None:
+        return False, None
+    current = at or dt.datetime.now(dt.timezone.utc)
+    poll_sec = max(30, int(config.get("poll_interval_seconds", 180)))
+    stale_limit = max(poll_sec * 3, 600)
+    age = max(0.0, (current - hb_dt).total_seconds())
+    return age > stale_limit, age
+
+
+def automation_precheck(config_path: Path, *, at: dt.datetime | None = None) -> dict[str, Any]:
     try:
         config = read_config(config_path)
         orca = config["orca"]["cli"]
@@ -517,20 +627,50 @@ def automation_precheck(config_path: Path) -> dict[str, Any]:
             except AdminError as exc:
                 return {"status": "pause-failed-missing-workspace", "run_automation": False,
                         "reason": missing, "error": str(exc), "state_preserved": True}
-        terminals = orca_json(orca, "terminal", "list", "--worktree",
-                              f"path:{repository['repo_path']}")
+        worktree = f"path:{repository['repo_path']}"
+        terminals = orca_json(orca, "terminal", "list", "--worktree", worktree)
         connected = [item for item in terminals.get("result", {}).get("terminals", [])
                      if item.get("title") == COORDINATOR_TITLE and item.get("connected")]
-        if len(connected) == 1:
+        stale_hb, hb_age = coordinator_heartbeat_stale(config, at=at)
+        if len(connected) == 1 and not stale_hb:
             return {"status": "healthy", "run_automation": False,
                     "terminal": connected[0].get("handle")}
-        return {"status": "needs-recovery", "run_automation": True,
-                "connected_coordinators": len(connected)}
+        repo_id = repository.get("repository_id")
+        if isinstance(repo_id, str) and repo_id:
+            paths = build_paths(repo_id)
+            runtime_watcher = Path(paths["runtime_watcher"])
+            if runtime_watcher.is_file():
+                try:
+                    for item in connected:
+                        if item.get("handle"):
+                            orca_json(orca, "terminal", "close", "--terminal", item["handle"])
+                    argv = [sys.executable, str(runtime_watcher), "run", "--config", str(config_path)]
+                    created = orca_json(
+                        orca, "terminal", "create", "--worktree", worktree,
+                        "--title", COORDINATOR_TITLE, "--command",
+                        _shell_join_command(argv, replace_shell=True),
+                    )
+                    terminal = created.get("result", {}).get("terminal", created.get("result", {}))
+                    return {
+                        "status": "recovered-in-precheck",
+                        "run_automation": False,
+                        "terminal": terminal.get("handle"),
+                        "previous_coordinators": len(connected),
+                        **({"stale_heartbeat_seconds": int(hb_age)} if stale_hb and hb_age is not None else {}),
+                    }
+                except AdminError:
+                    pass
+        return {
+            "status": "needs-recovery",
+            "run_automation": True,
+            "connected_coordinators": len(connected),
+            **({"stale_heartbeat_seconds": int(hb_age)} if stale_hb and hb_age is not None else {}),
+        }
     except (AdminError, OSError, KeyError, json.JSONDecodeError) as exc:
         return {"status": "needs-recovery", "run_automation": True, "error": str(exc)}
 
 
-def ensure_coordinator(config_path: Path) -> dict[str, Any]:
+def ensure_coordinator(config_path: Path, *, at: dt.datetime | None = None) -> dict[str, Any]:
     config = read_config(config_path)
     missing = workspace_error(config)
     if missing:
@@ -544,7 +684,8 @@ def ensure_coordinator(config_path: Path) -> dict[str, Any]:
     terminals = orca_json(orca, "terminal", "list", "--worktree", worktree)
     existing = [item for item in terminals.get("result", {}).get("terminals", [])
                 if item.get("title") == COORDINATOR_TITLE and item.get("connected")]
-    if len(existing) == 1:
+    stale_hb, _ = coordinator_heartbeat_stale(config, at=at)
+    if len(existing) == 1 and not stale_hb:
         return {"status": "running", "terminal": existing[0].get("handle")}
     for item in existing:
         if item.get("handle"):

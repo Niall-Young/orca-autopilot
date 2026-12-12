@@ -11,6 +11,7 @@ import {
   buildLocalDevPrompt,
   buildSystemHealthAlerts,
   classifyAutopilotManagedSession,
+  createAgentReadyIssue,
   extractTerminalQuestion,
   extractTerminalQuestionDetails,
   fetchGithubPullRequests,
@@ -18,6 +19,7 @@ import {
   findBundledHandoffSkill,
   hasAutopilotReceipt,
   hasHandoffCreatedIssue,
+  inferRepoPathConflictGroups,
   isAutopilotRuntimeOutdated,
   listInstalledAgents,
   looksLikeDuplicateOrConfirmationQuestion,
@@ -1115,4 +1117,163 @@ test('buildHandoffPrompt instructs checking open issues for overlapping hotspot 
   })
   assert.equal(prompt.includes('Conflict Group'), true)
   assert.equal(prompt.includes('Depends on'), true)
+})
+
+test('publish-pending stays in inProgress holding conflict group lock, and daemon alerts surface circuit breaker and stashed drafts', () => {
+  const alerts = buildSystemHealthAlerts({
+    repository: 'owner/repo',
+    autopilotInstalled: true,
+    batchCircuitBreaker: {
+      active: true,
+      consecutiveFailures: 3,
+      threshold: 3,
+      trippedAt: '2026-12-11T03:00:00Z',
+      summary: 'Paused after 3 consecutive failures'
+    },
+    autoStash: {
+      status: 'restore-conflict',
+      branch: 'main',
+      stashRef: 'stash@{0}',
+      updatedAt: '2026-12-11T04:00:00Z'
+    },
+    branchSync: {
+      branch: 'main',
+      ahead: 1,
+      behind: 0,
+      hasConflict: false,
+      dirty: false,
+      daemonState: { status: 'sync-pr-open' }
+    },
+    ledgerRows: [],
+    githubIssues: []
+  })
+  assert.equal(alerts.some((a) => a.id === 'alert-batch-circuit-breaker'), true)
+  assert.equal(alerts.some((a) => a.id === 'alert-auto-stash-conflict'), true)
+  assert.equal(alerts.some((a) => a.id === 'alert-branch-diverged'), false)
+
+  const merged = mergeBoardItems({
+    ledgerRows: [
+      {
+        node_id: 'N_pub',
+        repository: 'owner/repo',
+        issue_number: 61,
+        url: 'https://github.com/owner/repo/issues/61',
+        title: 'Offline verified feature',
+        created_at: '2026-12-11T01:00:00Z',
+        issue_updated_at: '2026-12-11T01:10:00Z',
+        status: 'publish-pending',
+        attempts: 1,
+        summary: 'waiting for network',
+        conflict_groups: '["orca-plugin/src"]',
+        pr_url: null,
+        merged_at: null,
+        attempt_status: 'publish-pending',
+        attempt_summary: 'waiting for network'
+      },
+      {
+        node_id: 'N_next',
+        repository: 'owner/repo',
+        issue_number: 62,
+        url: 'https://github.com/owner/repo/issues/62',
+        title: 'Queued feature on same module',
+        created_at: '2026-12-11T01:05:00Z',
+        issue_updated_at: '2026-12-11T01:05:00Z',
+        status: 'queued',
+        attempts: 0,
+        summary: null,
+        conflict_groups: '["orca-plugin/src"]',
+        pr_url: null,
+        merged_at: null,
+        attempt_status: null,
+        attempt_summary: null
+      }
+    ],
+    githubIssues: [],
+    agentQuestions: [],
+    publication: 'auto-merge'
+  })
+  assert.equal(merged.needsYou.length, 0)
+  assert.equal(merged.inProgress.length, 2)
+  const byNum = new Map(merged.inProgress.map((item) => [item.issueNumber, item]))
+  assert.ok(
+    byNum.get(61)?.statusLabel.includes('网络') ||
+      byNum.get(61)?.statusLabel.includes('network') ||
+      byNum.get(61)?.statusLabel.includes('red')
+  )
+  assert.deepEqual(byNum.get(62)?.waitingOnGroups, { 'orca-plugin/src': [61] })
+})
+
+test('createAgentReadyIssue deduplicates identical open issues and infers conflict groups from repo paths', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'direct-issue-test-'))
+  try {
+    mkdirSync(join(dir, 'src', 'auth'), { recursive: true })
+    writeFileSync(join(dir, 'src', 'auth', 'login.ts'), 'export const x = 1\n', 'utf8')
+
+    const groups = inferRepoPathConflictGroups(dir, '修复 src/auth/login.ts 登录超时')
+    assert.deepEqual(groups, ['src/auth'])
+
+    const createdBodies: string[] = []
+    const first = await createAgentReadyIssue(
+      {
+        repoPath: dir,
+        kind: 'bug',
+        title: '修复 src/auth/login.ts 登录超时',
+        followUpOf: 19
+      },
+      async (_cmd, args) => {
+        if (args[0] === 'issue' && args[1] === 'list') {
+          return { stdout: '[]', stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'label' && args[1] === 'create') {
+          return { stdout: '', stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'issue' && args[1] === 'create') {
+          const bodyIdx = args.indexOf('--body')
+          if (bodyIdx >= 0) createdBodies.push(args[bodyIdx + 1] || '')
+          return {
+            stdout: 'https://github.com/owner/repo/issues/25\n',
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      }
+    )
+    assert.equal(first.issueNumber, 25)
+    assert.equal(createdBodies.length, 1)
+    assert.ok(createdBodies[0]?.includes('src/auth'))
+    assert.ok(createdBodies[0]?.includes('#19'))
+
+    let createCalled = false
+    const duplicate = await createAgentReadyIssue(
+      {
+        repoPath: dir,
+        kind: 'bug',
+        title: '修复 src/auth/login.ts 登录超时'
+      },
+      async (_cmd, args) => {
+        if (args[0] === 'issue' && args[1] === 'list') {
+          return {
+            stdout: JSON.stringify([
+              {
+                number: 25,
+                title: '修复 src/auth/login.ts 登录超时',
+                url: 'https://github.com/owner/repo/issues/25'
+              }
+            ]),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        if (args[0] === 'issue' && args[1] === 'create') {
+          createCalled = true
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      }
+    )
+    assert.equal(createCalled, false)
+    assert.equal(duplicate.issueNumber, 25)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

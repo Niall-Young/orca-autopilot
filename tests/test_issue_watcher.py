@@ -2768,6 +2768,386 @@ class IssueWatcherTests(unittest.TestCase):
         self.assertEqual(1, len(item["attempt_history"]))
         self.assertEqual(42, item["attempt_history"][0]["pr_number"])
 
+    def test_auto_reconcile_dirty_local_worktree_commits_valid_changes_and_pushes_to_main(self) -> None:
+        bare = self.root / "remote.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", str(bare)], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "push", "-u", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        (self.repo / "local_note.txt").write_text("uncommitted user feature\n", encoding="utf-8")
+        config = self.config()
+        config["policy"]["publication"] = "auto-merge"
+        config["policy"]["auto_clean_local_worktree"] = True
+        config["policy"]["auto_push_local_branch"] = True
+        config["policy"]["pre_merge_commands"] = ["test -f local_note.txt"]
+        ledger = self.ledger()
+
+        res = WATCHER.auto_reconcile_dirty_local_worktree(
+            config, ledger, config["repositories"][0], "main",
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual("auto-committed", res["action"])
+        dirty = subprocess.run(["git", "-C", str(self.repo), "status", "--porcelain"],
+                               check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+        self.assertEqual("", dirty)
+        local_sha = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+                                   check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+        remote_sha = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "refs/heads/main"],
+                                    check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+        self.assertEqual(local_sha, remote_sha)
+
+    def test_auto_reconcile_dirty_local_worktree_stashes_broken_or_sensitive_draft_and_restores_when_idle(self) -> None:
+        (self.repo / ".env.production").write_text("API_SECRET=xyz\n", encoding="utf-8")
+        config = self.config()
+        config["policy"]["publication"] = "auto-merge"
+        config["policy"]["auto_clean_local_worktree"] = True
+        ledger = self.ledger()
+        ledger.enqueue(self.issue("I_active", 1))
+
+        stashed = WATCHER.auto_reconcile_dirty_local_worktree(
+            config, ledger, config["repositories"][0], "main",
+        )
+        self.assertIsNotNone(stashed)
+        self.assertEqual("auto-stashed", stashed["action"])
+        self.assertFalse((self.repo / ".env.production").exists())
+        self.assertEqual("stashed", ledger.auto_stash_state("owner/repo")["status"])
+
+        # While queued work still exists, stash stays safely parked.
+        self.assertEqual([], WATCHER.restore_idle_auto_stashes(config, ledger))
+        self.assertFalse((self.repo / ".env.production").exists())
+
+        # Once the queue drains, stash is automatically restored cleanly.
+        claimed = ledger.claim_next()
+        ledger.finish(claimed["node_id"], claimed["attempt_number"], "merged", summary="done")
+        restored = WATCHER.restore_idle_auto_stashes(config, ledger)
+        self.assertEqual(1, len(restored))
+        self.assertEqual("restored", restored[0]["status"])
+        self.assertTrue((self.repo / ".env.production").exists())
+        self.assertIsNone(ledger.auto_stash_state("owner/repo"))
+
+    def test_pin_canonical_base_branch_always_targets_main_when_local_on_temp_branch(self) -> None:
+        bare = self.root / "canonical-remote.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, stdout=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", str(bare)], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "push", "-u", "origin", "main"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "set-head", "origin", "main"], check=True)
+        # Switch local checkout onto an experimental branch
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-b", "experiment/scratch"], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        pinned = WATCHER._pin_canonical_base_branch(
+            self.repo, WATCHER.preferred_worktree_base_branch(self.repo), None,
+        )
+        self.assertIn(pinned, {"main", "origin/main"})
+
+    def test_publish_pending_defers_on_transient_network_error_and_publishes_with_zero_tokens_on_recovery(self) -> None:
+        config = self.config()
+        config["policy"]["publication"] = "auto-merge"
+        config["policy"]["transient_network_retry"] = True
+        config["policy"]["worker_mode"] = "lite"
+        ledger = self.ledger()
+        i1 = dict(self.issue("I_pub1", 1), body="冲突分组: core-auth")
+        i2 = dict(self.issue("I_pub2", 2), body="冲突分组: core-auth")
+        ledger.enqueue(i1)
+        ledger.enqueue(i2)
+        claimed = ledger.claim_next()
+
+        wt = self.root / "wt-pub1"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-b", "repair/pub-1", str(wt), "main"],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        base_sha = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"],
+                                  check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+        (wt / "feature.txt").write_text("implemented\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt), "add", "feature.txt"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat: add feature"], check=True,
+                       stdout=subprocess.PIPE)
+        head_sha = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"],
+                                  check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+
+        run_uid = str(uuid.uuid4())
+        ledger.assign_orca(
+            claimed["node_id"], 1,
+            run_id=run_uid, agent_id="codex",
+            orca_task_id="t_pub1", orca_dispatch_id="d_pub1",
+            orca_worktree_id=f"repo::{wt}", worktree_path=str(wt),
+            branch="repair/pub-1",
+        )
+        # Write file-backed receipt only (simulating >600 lines of truncated terminal output!)
+        rfile = WATCHER.receipt_file_path(ledger.path, run_uid)
+        rfile.parent.mkdir(parents=True, exist_ok=True)
+        rfile.write_text(json.dumps({
+            "status": "ready-for-review",
+            "summary": "Implemented auth feature cleanly",
+            "run_id": run_uid,
+            "worktree_path": str(wt),
+            "branch": "repair/pub-1",
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+        }), encoding="utf-8")
+
+        def fake_orca(_cfg, *args):
+            if args[:2] == ("orchestration", "worker-show"):
+                return {"ok": True, "result": {"state": "completed"}}
+            if args[:2] == ("orchestration", "worker-read"):
+                return {"ok": True, "result": {"output": "lots of trailing logs without stdout receipt\n"}}
+            return {"ok": True, "result": {}}
+
+        with mock.patch.object(WATCHER, "orca_call", side_effect=fake_orca), \
+             mock.patch.object(
+                 WATCHER, "publish_attempt_pr",
+                 side_effect=WATCHER.WatcherError("fatal: unable to access 'https://github.com/owner/repo.git/': Could not resolve host: github.com"),
+             ):
+            completed = WATCHER.reconcile_workers(config, ledger)
+
+        self.assertEqual("publish-pending", completed[0]["status"])
+        # Conflict group lock must still hold while publish-pending!
+        self.assertEqual([], ledger.claim_many(3))
+
+        # Network recovers on next tick -> 0-token publication succeeds!
+        with mock.patch.object(WATCHER, "orca_call", return_value={"ok": True, "result": {}}), \
+             mock.patch.object(WATCHER, "publish_attempt_pr", return_value={
+                 "pr_number": 88, "pr_url": "https://github.com/owner/repo/pull/88",
+             }):
+            published = WATCHER.reconcile_pending_publications(config, ledger)
+
+        self.assertEqual(1, len(published))
+        self.assertEqual("pr-open", published[0]["status"])
+        by_num = {item["issue_number"]: item for item in ledger.snapshot()["issues"]}
+        self.assertEqual("pr-open", by_num[1]["status"])
+
+    def test_dispatch_one_rolls_back_claim_on_transient_network_error_without_burning_attempt(self) -> None:
+        config = self.config()
+        config["policy"]["publication"] = "auto-merge"
+        config["policy"]["transient_network_retry"] = True
+        ledger = self.ledger()
+        ledger.enqueue(self.issue("I_net", 9))
+        claimed = ledger.claim_next()
+        self.assertEqual(1, claimed["attempt_number"])
+
+        with mock.patch.object(
+            WATCHER, "github_login",
+            side_effect=WATCHER.WatcherError("Could not resolve host: api.github.com"),
+        ):
+            outcome = WATCHER.dispatch_one(config, ledger, "run-1", claimed)
+
+        self.assertEqual("queued", outcome["status"])
+        self.assertTrue(outcome["deferred_network"])
+        snap = ledger.snapshot()["issues"][0]
+        self.assertEqual("queued", snap["status"])
+        self.assertEqual(0, snap["attempts"])
+        self.assertEqual([], snap["attempt_history"])
+
+    def test_single_flight_merge_train_ci_grace_window_and_flaky_ci_auto_rerun(self) -> None:
+        wf_dir = self.repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "ci.yml").write_text("name: CI\non: [pull_request]\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", ".github/workflows/ci.yml"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "chore: add ci workflow"],
+                       check=True, stdout=subprocess.PIPE)
+
+        config = self.config()
+        config["policy"]["publication"] = "auto-merge"
+        config["policy"]["require_ci"] = True
+        config["policy"]["ci_registration_grace_seconds"] = 90
+        config["policy"]["max_ci_reruns"] = 1
+        config["policy"]["sync_local_branch"] = False
+        ledger = self.ledger()
+
+        t0 = dt.datetime(2026, 8, 27, 1, 0, 0, tzinfo=dt.timezone.utc)
+        for idx in (1, 2):
+            ledger.enqueue(self.issue(f"I_m{idx}", idx))
+        claimed = ledger.claim_many(2, at=t0)
+        for item in claimed:
+            num = item["issue_number"]
+            wt = self.root / f"wt-m{num}"
+            wt.mkdir()
+            ledger.assign_orca(
+                item["node_id"], 1,
+                run_id=str(uuid.uuid4()), agent_id="codex",
+                orca_task_id=f"tm{num}", orca_dispatch_id=f"dm{num}",
+                orca_worktree_id=f"repo::{wt}", worktree_path=str(wt),
+                branch=f"repair/m{num}",
+            )
+            with mock.patch.object(WATCHER, "now", return_value=t0):
+                ledger.finish(
+                    item["node_id"], 1, "pr-open",
+                    summary=f"PR #{10 + num} opened",
+                    pr_number=10 + num,
+                    pr_url=f"https://github.com/owner/repo/pull/{10 + num}",
+                    head_sha=f"sha{num}",
+                )
+
+        # 1) 20s after PR creation with empty statusCheckRollup -> grace window defers merge!
+        with mock.patch.object(WATCHER, "github_pr_view", return_value={
+            "state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+            "baseRefName": "main", "headRefName": "repair/m1", "headRefOid": "sha1",
+            "statusCheckRollup": [],
+        }), mock.patch.object(WATCHER, "merge_github_pr") as merge_mock:
+            res_grace = WATCHER.reconcile_pull_requests(
+                config, ledger, at=t0 + dt.timedelta(seconds=20),
+            )
+        self.assertEqual([], res_grace)
+        merge_mock.assert_not_called()
+
+        # 2) Flaky CI failure triggers 1 automatic `gh run rerun --failed` instead of needs-human!
+        real_command = WATCHER.command
+        rerun_calls: list[list[str]] = []
+
+        def fake_command(argv, cwd=None, **kwargs):
+            if argv[:3] == ["gh", "run", "rerun"]:
+                rerun_calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return real_command(argv, cwd=cwd, **kwargs)
+
+        with mock.patch.object(WATCHER, "github_pr_view", side_effect=[
+            {
+                "state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                "baseRefName": "main", "headRefName": "repair/m1", "headRefOid": "sha1",
+                "statusCheckRollup": [{
+                    "name": "unit-tests",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/owner/repo/actions/runs/987654321/job/111",
+                }],
+            },
+            {
+                "state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                "baseRefName": "main", "headRefName": "repair/m2", "headRefOid": "sha2",
+                "statusCheckRollup": [{"name": "unit-tests", "status": "IN_PROGRESS", "conclusion": ""}],
+            },
+        ]), mock.patch.object(WATCHER, "command", side_effect=fake_command):
+            res_rerun = WATCHER.reconcile_pull_requests(
+                config, ledger, at=t0 + dt.timedelta(seconds=120),
+            )
+        self.assertEqual(1, len(rerun_calls))
+        self.assertIn("987654321", rerun_calls[0])
+        self.assertEqual("pr-open", res_rerun[0]["status"])
+
+        # 3) Next tick: both PRs pass CI, but Single-Flight Merge Train merges PR #11 and defers PR #12!
+        with mock.patch.object(WATCHER, "github_pr_view", side_effect=[
+            {
+                "state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                "baseRefName": "main", "headRefName": "repair/m1", "headRefOid": "sha1",
+                "statusCheckRollup": [{"name": "unit-tests", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            },
+            {
+                "state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                "baseRefName": "main", "headRefName": "repair/m2", "headRefOid": "sha2",
+                "statusCheckRollup": [{"name": "unit-tests", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            },
+        ]), mock.patch.object(WATCHER, "merge_github_pr") as merge_mock, \
+             mock.patch.object(WATCHER, "close_github_issue"), \
+             mock.patch.object(WATCHER, "cleanup_attempt"):
+            res_train = WATCHER.reconcile_pull_requests(
+                config, ledger, at=t0 + dt.timedelta(seconds=240),
+            )
+        merge_mock.assert_called_once_with("https://github.com/owner/repo/pull/11", "squash")
+        statuses = {item["pr_url"]: item for item in res_train}
+        self.assertEqual("merged", statuses["https://github.com/owner/repo/pull/11"]["status"])
+        self.assertTrue(statuses["https://github.com/owner/repo/pull/12"].get("deferred_merge"))
+
+    def test_worker_thrash_loop_circuit_breakers_reopen_and_sleep_compensation(self) -> None:
+        config = self.config()
+        config["policy"]["unattended_decisions"] = True
+        config["policy"]["max_consecutive_batch_failures"] = 2
+        ledger = self.ledger(attempts=3)
+        t0 = dt.datetime(2026, 8, 27, 1, 0, 0, tzinfo=dt.timezone.utc)
+
+        # 1) Git-tree edit-revert oscillation loop stops early as needs-human
+        ledger.enqueue(self.issue("I_loop", 1))
+        c1 = ledger.claim_next(at=t0)
+        wt_loop = self.root / "wt-loop"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-b", "repair/loop-1", str(wt_loop), "main"],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ledger.assign_orca(
+            c1["node_id"], 1,
+            run_id=str(uuid.uuid4()), agent_id="codex",
+            orca_task_id="tl1", orca_dispatch_id="dl1",
+            orca_worktree_id=f"repo::{wt_loop}", worktree_path=str(wt_loop),
+            branch="repair/loop-1",
+        )
+        # Oscillate tree state A -> B -> A -> B -> A -> B -> A across heartbeats
+        step = 0
+        for toggle in (True, False, True, False, True, False, True):
+            step += 1
+            if toggle:
+                (wt_loop / "osc.txt").write_text("variant-B\n", encoding="utf-8")
+            else:
+                (wt_loop / "osc.txt").unlink(missing_ok=True)
+            reason, force_nh = WATCHER._check_worker_thrash_loop(
+                ledger, {"node_id": c1["node_id"], "attempt_number": 1, "worktree_path": str(wt_loop)},
+                elapsed=360.0,
+            )
+            if reason is not None:
+                break
+        self.assertIsNotNone(reason)
+        self.assertTrue(force_nh)
+        self.assertIn("oscillation loop", reason)
+
+        # Finish I_loop as needs-human (1st batch failure)
+        ledger.finish(c1["node_id"], 1, "needs-human", summary=reason)
+        ledger.record_batch_outcome(c1["node_id"], succeeded=False, max_consecutive_failures=2, summary=reason)
+        self.assertIsNone(ledger.batch_circuit_breaker())
+
+        # 2) Identical consecutive failure circuit breaker + stateful retry prompt + global batch breaker
+        patch_file = self.root / "same.patch"
+        patch_file.write_text("diff --git a/x b/x\n+broken\n", encoding="utf-8")
+        ledger.enqueue(self.issue("I_same", 2))
+        c2_a1 = ledger.claim_next(at=t0)
+        ledger.finish(c2_a1["node_id"], 1, "failed", summary="AssertionError: expected 200 got 500",
+                      failure_patch_path=str(patch_file))
+        self.assertTrue(ledger.enqueue(self.issue("I_same", 2)))
+        c2_a2 = ledger.claim_next(at=t0)
+        c2_a2["previous_attempt"] = ledger.previous_attempt_context("I_same", 2)
+        c2_a2["run_id"] = "r2"
+        c2_a2["receipt_file"] = str(WATCHER.receipt_file_path(ledger.path, "r2"))
+        c2_a2["issue"] = self.issue("I_same", 2)
+        retry_prompt = WATCHER.prompt_for(c2_a2, config)
+        self.assertIn("Unattended autonomous mode", retry_prompt)
+        self.assertIn("AssertionError: expected 200 got 500", retry_prompt)
+        self.assertIn(str(patch_file), retry_prompt)
+
+        ledger.finish(c2_a2["node_id"], 2, "failed", summary="AssertionError: expected 200 got 500",
+                      failure_patch_path=str(patch_file))
+        # Re-enqueuing with identical failure summary + identical patch trips circuit break -> needs-human!
+        self.assertFalse(ledger.enqueue(self.issue("I_same", 2)))
+        by_num = {item["issue_number"]: item for item in ledger.snapshot()["issues"]}
+        self.assertEqual("needs-human", by_num[2]["status"])
+
+        # 2nd distinct Issue failure trips global batch circuit breaker!
+        breaker = ledger.record_batch_outcome("I_same", succeeded=False, max_consecutive_failures=2,
+                                              summary="identical failure")
+        self.assertIsNotNone(breaker)
+        self.assertTrue(ledger.batch_circuit_breaker()["active"])
+        ledger.enqueue(self.issue("I_blocked_by_cb", 3))
+        self.assertEqual([], ledger.claim_many(3, at=t0))
+
+        # Manual retry clears the batch circuit breaker!
+        ledger.retry(self.issue("I_loop", 1)["url"], self.repo, False)
+        self.assertIsNone(ledger.batch_circuit_breaker())
+
+        # 3) Sleep clock-jump timer compensation shifts active lease_started_at forward
+        claimed_after_cb = ledger.claim_next(at=t0)
+        self.assertIsNotNone(claimed_after_cb)
+        shifted = ledger.extend_active_timers(7200.0)
+        self.assertGreaterEqual(shifted, 1)
+        # Even 7215s later (within 30s lease after 7200s sleep shift), claim is NOT falsely expired as stale_worker!
+        self.assertEqual([], ledger.claim_many(1, at=t0 + dt.timedelta(seconds=7215)))
+
+        # 4) Reopened merged Issue on GitHub with newer updatedAt re-queues automatically
+        reopen_issue = dict(self.issue("I_reopen", 4), updatedAt="2026-08-27T01:00:00Z")
+        ledger.enqueue(reopen_issue)
+        ledger.clear_batch_circuit_breaker()
+        cr = ledger.claim_many(3, at=t0)[-1]
+        ledger.finish(cr["node_id"], cr["attempt_number"], "merged",
+                      summary="PR merged", merged_at="2026-08-27T02:00:00Z")
+        self.assertFalse(ledger.enqueue(dict(reopen_issue, updatedAt="2026-08-27T01:30:00Z")))
+        self.assertTrue(ledger.enqueue(dict(reopen_issue, updatedAt="2026-08-27T03:00:00Z")))
+        by_num = {item["issue_number"]: item for item in ledger.snapshot()["issues"]}
+        self.assertEqual("retry-pending", by_num[4]["status"])
+
 
 if __name__ == "__main__":
     unittest.main()

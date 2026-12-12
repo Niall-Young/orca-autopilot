@@ -16,8 +16,18 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+    try:
+        import msvcrt  # type: ignore[import-not-found]
+    except ImportError:
+        msvcrt = None  # type: ignore[assignment]
 
 CONFIG_VERSIONS = {2, 3}
 LEDGER_VERSION = 6
@@ -46,16 +56,83 @@ CONFLICT_GROUP_PLACEHOLDERS = {"none", "null", "n/a", "na", "nil", "tbd", "无",
 FENCED_CODE_BLOCK = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
 ISSUE_REF = re.compile(r"(?:#|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/)(\d+)\b")
 CHILD_STATES = {"succeeded", "ready-for-review", "needs-human", "blocked", "failed"}
-STOPPED_STATES = {"ready-for-review", "pr-open", "merged", "needs-human", "blocked", "failed", "discarded"}
+STOPPED_STATES = {
+    "ready-for-review", "publish-pending", "pr-open", "merged",
+    "needs-human", "blocked", "failed", "discarded",
+}
 RESOLVED_DEPENDENCY_STATES = {"accepted", "merged"}
-CONFLICT_GROUP_ACTIVE_STATES = {"claimed", "running", "ready-for-review", "pr-open"}
+CONFLICT_GROUP_ACTIVE_STATES = {"claimed", "running", "ready-for-review", "publish-pending", "pr-open"}
 PRUNABLE_ATTEMPT_STATES = {"failed", "discarded", "rejected"}
-PROTECTED_ISSUE_STATES = {"claimed", "running", "ready-for-review", "pr-open", "needs-human"}
+PROTECTED_ISSUE_STATES = {
+    "claimed", "running", "ready-for-review", "publish-pending", "pr-open", "needs-human",
+}
 PUBLICATION_MODES = {"auto-merge", "pr-only", "never"}
 MERGE_METHODS = {"squash", "merge", "rebase"}
 WORKER_MODES = {"standard", "lite"}
 LOCAL_DEV_LOCK_FILENAME = "autopilot-local-dev.lock.json"
 LOCAL_DEV_LOCK_TTL_SECONDS = 7200
+AUTO_STASH_META_PREFIX = "auto_stash:"
+THRASH_META_PREFIX = "thrash:"
+WAIT_NUDGE_META_PREFIX = "wait_nudge:"
+BATCH_CIRCUIT_BREAKER_KEY = "batch_circuit_breaker"
+BATCH_CONSECUTIVE_FAILURES_KEY = "batch_consecutive_failures"
+COORDINATOR_HEARTBEAT_KEY = "coordinator_heartbeat"
+COORDINATOR_PID_KEY = "coordinator_pid"
+DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 120.0
+DEFAULT_WORKER_START_TIMEOUT_MS = 300000
+REPO_PATH_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)(?![A-Za-z0-9_./-])"
+)
+SENSITIVE_WORKTREE_PATH_RE = re.compile(
+    r"(?i)(?:^|/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|.*\.(?:pem|key|p12|pfx)|id_(?:rsa|ed25519|ecdsa).*|.*(?:credentials|secret|token)s?\.(?:json|ya?ml|toml|ini))$"
+)
+TRANSIENT_NETWORK_PATTERNS = (
+    "request: eof",
+    "early eof",
+    "unexpected eof",
+    "could not resolve host",
+    "temporary failure in name resolution",
+    "no such host",
+    "nodename nor servname provided",
+    "network is unreachable",
+    "no route to host",
+    "connection refused",
+    "connection reset",
+    "software caused connection abort",
+    "broken pipe",
+    "tls handshake timeout",
+    "i/o timeout",
+    "operation timed out",
+    "connection timed out",
+    "command timed out",
+    "unable to access 'https://",
+    "failed to connect to github.com",
+    "rpc failed",
+    "the remote end hung up unexpectedly",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "secondary rate limit",
+    "api rate limit exceeded",
+)
+TRANSIENT_MERGE_PATTERNS = (
+    "base branch was modified",
+    "head branch was modified",
+    "mergeability",
+    "was not mergeable",
+    "try again",
+)
+PROTECTED_BRANCH_PUSH_PATTERNS = (
+    "gh006",
+    "protected branch update failed",
+    "protected branch hook declined",
+    "changes must be made through a pull request",
+)
+GITHUB_ACTIONS_RUN_URL_RE = re.compile(r"/actions/runs/(\d+)")
 CI_FAILURE_CONCLUSIONS = {
     "FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE",
 }
@@ -174,6 +251,9 @@ def load_config(path: Path) -> dict[str, Any]:
         raise WatcherError("heartbeat_timeout_seconds must be non-negative")
     config["heartbeat_timeout_seconds"] = heartbeat_timeout
     config["poll_interval_seconds"] = max(1, int(config.get("poll_interval_seconds", 180)))
+    config["worker_start_timeout_ms"] = max(
+        10000, int(config.get("worker_start_timeout_ms", DEFAULT_WORKER_START_TIMEOUT_MS))
+    )
     config["max_attempts"] = int(config.get("max_attempts", 2))
     if config["max_attempts"] < 1:
         raise WatcherError("max_attempts must be positive")
@@ -199,6 +279,36 @@ def load_config(path: Path) -> dict[str, Any]:
     policy["auto_push_local_branch"] = bool(
         policy.get("auto_push_local_branch", publication == "auto-merge")
     )
+    policy["auto_clean_local_worktree"] = bool(
+        policy.get("auto_clean_local_worktree", publication == "auto-merge")
+    )
+    policy["transient_network_retry"] = bool(
+        policy.get("transient_network_retry", publication == "auto-merge")
+    )
+    policy["unattended_decisions"] = bool(
+        policy.get("unattended_decisions", publication == "auto-merge")
+    )
+    policy["auto_sync_pr_on_protected_branch"] = bool(
+        policy.get("auto_sync_pr_on_protected_branch", publication == "auto-merge")
+    )
+    ci_grace = int(policy.get("ci_registration_grace_seconds", 90))
+    if ci_grace < 0:
+        raise WatcherError("policy.ci_registration_grace_seconds must be non-negative")
+    policy["ci_registration_grace_seconds"] = ci_grace
+    ci_pending_timeout = int(policy.get("ci_pending_timeout_seconds", 2700))
+    if ci_pending_timeout < 0:
+        raise WatcherError("policy.ci_pending_timeout_seconds must be non-negative")
+    policy["ci_pending_timeout_seconds"] = ci_pending_timeout
+    max_ci_reruns = int(policy.get("max_ci_reruns", 1 if publication == "auto-merge" else 0))
+    if max_ci_reruns < 0:
+        raise WatcherError("policy.max_ci_reruns must be non-negative")
+    policy["max_ci_reruns"] = max_ci_reruns
+    max_consecutive_batch_failures = int(
+        policy.get("max_consecutive_batch_failures", 3 if publication == "auto-merge" else 0)
+    )
+    if max_consecutive_batch_failures < 0:
+        raise WatcherError("policy.max_consecutive_batch_failures must be non-negative")
+    policy["max_consecutive_batch_failures"] = max_consecutive_batch_failures
     max_conflict_resolutions = int(policy.get("max_conflict_resolutions", 2))
     if max_conflict_resolutions < 0:
         raise WatcherError("policy.max_conflict_resolutions must be non-negative")
@@ -324,6 +434,173 @@ def normalize_conflict_groups(value: Any) -> list[str]:
             if token:
                 result.add(token)
     return sorted(result)
+
+
+def infer_repo_path_conflict_groups(
+    repo_path: Path | None,
+    title: str,
+    body: str,
+) -> list[str]:
+    """Infer conflict groups from existing repository file/directory paths mentioned in prose
+    when an Issue (such as a `/direct` one-liner) omits an explicit `冲突分组:` declaration.
+    Uses only local filesystem lookups (zero subprocess calls).
+    """
+    if repo_path is None or not repo_path.is_dir():
+        return []
+    combined = _strip_fenced_code_blocks(f"{title or ''}\n{body or ''}")
+    if "/" not in combined:
+        return []
+    resolved_root = repo_path.resolve()
+    found: set[str] = set()
+    for match in REPO_PATH_CANDIDATE_RE.finditer(combined):
+        raw = match.group(1).strip().strip("`'\".,;:()[]<>").lstrip("./")
+        if not raw or ".." in raw or raw.startswith(("http/", "https/", "github.com/")):
+            continue
+        candidate = (resolved_root / raw).resolve()
+        try:
+            rel = candidate.relative_to(resolved_root)
+        except ValueError:
+            continue
+        if not candidate.exists() or (rel.parts and rel.parts[0] == ".git"):
+            continue
+        rel_posix = rel.as_posix()
+        token = _normalize_conflict_group_token(rel_posix)
+        if token:
+            found.add(token)
+    return sorted(found)[:6]
+
+
+def is_transient_network_error(message: str) -> bool:
+    lowered = (message or "").lower()
+    return any(pattern in lowered for pattern in TRANSIENT_NETWORK_PATTERNS)
+
+
+def is_transient_merge_error(message: str) -> bool:
+    lowered = (message or "").lower()
+    return is_transient_network_error(lowered) or any(
+        pattern in lowered for pattern in TRANSIENT_MERGE_PATTERNS
+    )
+
+
+def is_protected_branch_push_error(message: str) -> bool:
+    lowered = (message or "").lower()
+    return any(pattern in lowered for pattern in PROTECTED_BRANCH_PUSH_PATTERNS)
+
+
+def receipt_file_path(state_db: Path, run_id: str) -> Path:
+    return state_db.parent / "receipts" / f"{run_id}.json"
+
+
+def load_file_receipt(
+    state_db: Path,
+    run_id: str | None,
+    *,
+    branch_sync: bool = False,
+) -> dict[str, Any] | None:
+    if not isinstance(run_id, str) or not run_id.strip():
+        return None
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", run_id.strip())
+    path = state_db.parent / "receipts" / f"{safe_name}.json"
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.startswith("AUTOPILOT_RESULT:"):
+        raw = raw.removeprefix("AUTOPILOT_RESULT:").strip()
+    elif raw.startswith("AUTOPILOT_BRANCH_SYNC_RESULT:"):
+        raw = raw.removeprefix("AUTOPILOT_BRANCH_SYNC_RESULT:").strip()
+    if branch_sync:
+        return _valid_branch_sync_receipt_dict(raw)
+    parsed = _valid_receipt_dict(raw)
+    if parsed is not None and is_placeholder_receipt(parsed):
+        return None
+    return parsed
+
+
+@contextmanager
+def coordinator_singleton_lock(state_db: Path) -> Iterator[bool]:
+    """Acquire a non-blocking OS file lock so two coordinator daemons never split-brain."""
+    lock_path = state_db.parent / f"{state_db.name}.coordinator.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+", encoding="utf-8")
+    acquired = False
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except BlockingIOError:
+                acquired = False
+        elif msvcrt is not None:
+            try:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                acquired = True
+            except OSError:
+                acquired = False
+        else:
+            acquired = True
+        if acquired:
+            handle.seek(0)
+            handle.truncate()
+            handle.write(json.dumps({"pid": os.getpid(), "started_at": iso()}) + "\n")
+            handle.flush()
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        handle.close()
+
+
+class SleepInhibitor:
+    """Keep the host awake (display allowed to sleep) while unattended tasks are active."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+
+    def sync(self, active: bool) -> None:
+        if active:
+            if self._proc is not None and self._proc.poll() is None:
+                return
+            self._proc = None
+            if sys.platform == "darwin" and shutil.which("caffeinate"):
+                try:
+                    self._proc = subprocess.Popen(
+                        ["caffeinate", "-i", "-s", "-w", str(os.getpid())],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                except OSError:
+                    self._proc = None
+        else:
+            self.stop()
+
+    def stop(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    self._proc.kill()
+                except OSError:
+                    pass
+            finally:
+                self._proc = None
 
 
 def find_dependency_cycle(start: int, graph: dict[int, list[int]]) -> list[int] | None:
@@ -553,6 +830,163 @@ class Ledger:
                 states[repo_key] = parsed
         return states
 
+    def auto_stash_state(self, repository: str) -> dict[str, Any] | None:
+        raw = self.metadata(f"{AUTO_STASH_META_PREFIX}{repository}")
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def set_auto_stash_state(self, repository: str, state: dict[str, Any]) -> None:
+        self.set_metadata(
+            f"{AUTO_STASH_META_PREFIX}{repository}",
+            json.dumps(state, ensure_ascii=False, sort_keys=True),
+        )
+
+    def clear_auto_stash_state(self, repository: str) -> None:
+        self.delete_metadata(f"{AUTO_STASH_META_PREFIX}{repository}")
+
+    def all_auto_stash_states(self) -> dict[str, dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT key, value FROM metadata WHERE key LIKE ?",
+            (f"{AUTO_STASH_META_PREFIX}%",),
+        ).fetchall()
+        states: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            repo_key = str(row["key"]).removeprefix(AUTO_STASH_META_PREFIX)
+            try:
+                parsed = json.loads(str(row["value"]))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                states[repo_key] = parsed
+        return states
+
+    def batch_circuit_breaker(self) -> dict[str, Any] | None:
+        raw = self.metadata(BATCH_CIRCUIT_BREAKER_KEY)
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def clear_batch_circuit_breaker(self) -> None:
+        self.delete_metadata(BATCH_CIRCUIT_BREAKER_KEY)
+        self.delete_metadata(BATCH_CONSECUTIVE_FAILURES_KEY)
+
+    def record_batch_outcome(
+        self,
+        node_id: str,
+        *,
+        succeeded: bool,
+        max_consecutive_failures: int = 0,
+        summary: str = "",
+        reason: str = "",
+        issue_number: int | None = None,
+        at: dt.datetime | None = None,
+    ) -> dict[str, Any] | None:
+        if succeeded:
+            self.clear_batch_circuit_breaker()
+            return None
+        if max_consecutive_failures <= 0:
+            return None
+        msg = summary or reason
+        stamp = iso(at)
+        raw = self.metadata(BATCH_CONSECUTIVE_FAILURES_KEY)
+        entries: list[dict[str, Any]] = []
+        if raw:
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, list):
+                    entries = [item for item in loaded if isinstance(item, dict)]
+            except json.JSONDecodeError:
+                entries = []
+        entries = [item for item in entries if item.get("node_id") != node_id]
+        entries.append({
+            "node_id": node_id,
+            "issue_number": issue_number,
+            "summary": (msg or "")[:200],
+            "at": stamp,
+        })
+        self.set_metadata(BATCH_CONSECUTIVE_FAILURES_KEY, json.dumps(entries, ensure_ascii=False))
+        if len(entries) >= max_consecutive_failures:
+            breaker = {
+                "active": True,
+                "tripped_at": stamp,
+                "consecutive_failures": len(entries),
+                "threshold": max_consecutive_failures,
+                "recent_failures": entries[-max_consecutive_failures:],
+                "summary": (
+                    f"Paused new Issue claims after {len(entries)} consecutive distinct-Issue "
+                    f"failures to prevent runaway token burn. Latest: {(msg or 'task failed')[:160]}"
+                ),
+            }
+            self.set_metadata(BATCH_CIRCUIT_BREAKER_KEY, json.dumps(breaker, ensure_ascii=False, sort_keys=True))
+            return breaker
+        return None
+
+    def _reopen_baseline_attempts_in_tx(self, node_id: str) -> tuple[int, int]:
+        row = self.connection.execute(
+            "SELECT id, detail FROM events WHERE node_id=? AND kind='reopened_requeued' ORDER BY id DESC LIMIT 1",
+            (node_id,),
+        ).fetchone()
+        if row is None:
+            return 0, 0
+        try:
+            detail = json.loads(row["detail"])
+            return int(row["id"]), int(detail.get("baseline_attempts", 0))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return int(row["id"]), 0
+
+    def _implementation_attempt_count_in_tx(self, node_id: str) -> int:
+        reopen_event_id, baseline_attempts = self._reopen_baseline_attempts_in_tx(node_id)
+        total_row = self.connection.execute(
+            "SELECT attempts FROM issues WHERE node_id=?", (node_id,),
+        ).fetchone()
+        total = int(total_row[0]) if total_row else 0
+        conflict_row = self.connection.execute(
+            "SELECT COUNT(*) FROM events WHERE node_id=? AND kind='pr_conflict_requeued' AND id > ?",
+            (node_id, reopen_event_id),
+        ).fetchone()
+        conflicts = int(conflict_row[0]) if conflict_row else 0
+        return max(0, (total - baseline_attempts) - conflicts)
+
+    def implementation_attempt_count(self, node_id: str) -> int:
+        return self._implementation_attempt_count_in_tx(node_id)
+
+    def _has_identical_consecutive_failure_in_tx(self, node_id: str) -> str | None:
+        _, baseline_attempts = self._reopen_baseline_attempts_in_tx(node_id)
+        rows = self.connection.execute(
+            """SELECT attempt_number, status, summary, failure_patch_path
+               FROM attempts WHERE node_id=? AND attempt_number > ?
+               ORDER BY attempt_number DESC LIMIT 2""",
+            (node_id, baseline_attempts),
+        ).fetchall()
+        if len(rows) < 2:
+            return None
+        latest, prev = rows[0], rows[1]
+        if latest["status"] != "failed" or prev["status"] != "failed":
+            return None
+        s1 = (str(latest["summary"] or "").strip())
+        s2 = (str(prev["summary"] or "").strip())
+        p1 = latest["failure_patch_path"]
+        p2 = prev["failure_patch_path"]
+        if not p1 or not p2 or not Path(str(p1)).is_file() or not Path(str(p2)).is_file():
+            return None
+        try:
+            h1 = hashlib.sha256(Path(str(p1)).read_bytes()).hexdigest()
+            h2 = hashlib.sha256(Path(str(p2)).read_bytes()).hexdigest()
+        except OSError:
+            return None
+        if s1 and s1 == s2 and h1 == h2:
+            return s1
+        return None
+
     def enqueue(self, issue: dict[str, Any]) -> bool:
         depends_on = normalize_depends_on(
             issue.get("depends_on")
@@ -568,6 +1002,7 @@ class Ledger:
         conflict_groups_json = json.dumps(conflict_groups, ensure_ascii=False, separators=(",", ":"))
         self.connection.execute("BEGIN IMMEDIATE")
         try:
+            changed = False
             cursor = self.connection.execute(
                 """INSERT OR IGNORE INTO issues
                    (node_id, repository, issue_number, url, title, created_at, issue_updated_at,
@@ -576,7 +1011,8 @@ class Ledger:
                 (issue["id"], issue["repository"], issue["number"], issue["url"], issue.get("title", ""),
                  issue["createdAt"], issue["updatedAt"], depends_json, conflict_groups_json),
             )
-            if cursor.rowcount:
+            if cursor.rowcount > 0:
+                changed = True
                 self._event(
                     issue["id"],
                     "discovered",
@@ -588,23 +1024,67 @@ class Ledger:
                        WHERE node_id=? AND status IN ('queued', 'retry-pending', 'failed')""",
                     (depends_json, conflict_groups_json, issue["id"]),
                 )
-                cursor = self.connection.execute(
-                    """UPDATE issues SET status='retry-pending', title=?, issue_updated_at=?,
-                       depends_on=?, conflict_groups=?, lease_started_at=NULL, lease_owner=NULL,
-                       pid=NULL, summary=NULL, returncode=NULL, log_path=NULL
-                       WHERE node_id=? AND status='failed' AND attempts < ?""",
-                    (issue.get("title", ""), issue["updatedAt"], depends_json, conflict_groups_json,
-                     issue["id"], self.max_attempts),
-                )
-                if cursor.rowcount:
-                    self._event(issue["id"], "automatic_retry_queued", {
-                        "attempts": int(self.connection.execute(
-                            "SELECT attempts FROM issues WHERE node_id=?", (issue["id"],)
-                        ).fetchone()[0]),
-                        "max_attempts": self.max_attempts,
-                    })
+                existing = self.connection.execute(
+                    "SELECT status, attempts, issue_updated_at FROM issues WHERE node_id=?",
+                    (issue["id"],),
+                ).fetchone()
+                if existing is not None and existing["status"] in {"merged", "accepted"}:
+                    merged_row = self.connection.execute(
+                        "SELECT MAX(merged_at) FROM attempts WHERE node_id=? AND merged_at IS NOT NULL",
+                        (issue["id"],),
+                    ).fetchone()
+                    ref_ts = (merged_row[0] if merged_row and merged_row[0] else None) or existing["issue_updated_at"]
+                    try:
+                        is_reopened = bool(ref_ts) and parse_time(str(issue["updatedAt"])) > parse_time(str(ref_ts))
+                    except WatcherError:
+                        is_reopened = False
+                    if is_reopened:
+                        upd = self.connection.execute(
+                            """UPDATE issues SET status='retry-pending', title=?, issue_updated_at=?,
+                               depends_on=?, conflict_groups=?, lease_started_at=NULL, lease_owner=NULL,
+                               pid=NULL, summary=NULL, returncode=NULL, log_path=NULL
+                               WHERE node_id=?""",
+                            (issue.get("title", ""), issue["updatedAt"], depends_json, conflict_groups_json,
+                             issue["id"]),
+                        )
+                        if upd.rowcount > 0:
+                            changed = True
+                            self._event(issue["id"], "reopened_requeued", {
+                                "baseline_attempts": int(existing["attempts"]),
+                                "updated_at": issue["updatedAt"],
+                            })
+                        self.connection.execute("COMMIT")
+                        return changed
+                if existing is not None and existing["status"] == "failed":
+                    repeated_summary = self._has_identical_consecutive_failure_in_tx(issue["id"])
+                    if repeated_summary is not None:
+                        cb_summary = f"circuit-break: identical repeated failure patch and error ({repeated_summary[:180]})"
+                        self.connection.execute(
+                            "UPDATE issues SET status='needs-human', summary=? WHERE node_id=?",
+                            (cb_summary, issue["id"]),
+                        )
+                        self._event(issue["id"], "identical_failure_circuit_break", {"summary": cb_summary})
+                        self.connection.execute("COMMIT")
+                        return False
+                    dev_attempts = self._implementation_attempt_count_in_tx(issue["id"])
+                    if dev_attempts < self.max_attempts:
+                        upd = self.connection.execute(
+                            """UPDATE issues SET status='retry-pending', title=?, issue_updated_at=?,
+                               depends_on=?, conflict_groups=?, lease_started_at=NULL, lease_owner=NULL,
+                               pid=NULL, summary=NULL, returncode=NULL, log_path=NULL
+                               WHERE node_id=? AND status='failed'""",
+                            (issue.get("title", ""), issue["updatedAt"], depends_json, conflict_groups_json,
+                             issue["id"]),
+                        )
+                        if upd.rowcount > 0:
+                            changed = True
+                            self._event(issue["id"], "automatic_retry_queued", {
+                                "attempts": int(existing["attempts"]),
+                                "implementation_attempts": dev_attempts,
+                                "max_attempts": self.max_attempts,
+                            })
             self.connection.execute("COMMIT")
-            return bool(cursor.rowcount)
+            return changed
         except Exception:
             self.connection.execute("ROLLBACK")
             raise
@@ -668,7 +1148,7 @@ class Ledger:
                 "SELECT COUNT(*) FROM issues WHERE status IN ('claimed', 'running')"
             ).fetchone()[0])
             available = max(0, limit - active)
-            if available <= 0:
+            if available <= 0 or self.batch_circuit_breaker() is not None:
                 self.connection.execute("COMMIT")
                 return []
             candidates = self.connection.execute(
@@ -682,7 +1162,7 @@ class Ledger:
             occupied_groups: set[tuple[str, str]] = set()
             for active_row in self.connection.execute(
                 """SELECT repository, conflict_groups FROM issues
-                   WHERE status IN ('claimed', 'running', 'ready-for-review', 'pr-open')"""
+                   WHERE status IN ('claimed', 'running', 'ready-for-review', 'publish-pending', 'pr-open')"""
             ).fetchall():
                 active_repo = str(active_row["repository"])
                 for group in normalize_conflict_groups(active_row["conflict_groups"]):
@@ -846,6 +1326,205 @@ class Ledger:
                WHERE attempts.status='pr-open' ORDER BY issues.created_at, issues.issue_number"""
         )]
 
+    def pending_publication_attempts(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.connection.execute(
+            """SELECT attempts.*, issues.repository, issues.issue_number, issues.url, issues.title
+               FROM attempts JOIN issues USING(node_id)
+               WHERE attempts.status='publish-pending' ORDER BY issues.created_at, issues.issue_number"""
+        )]
+
+    def historical_attempts(self, node_id: str, *, before_attempt: int | None = None) -> list[dict[str, Any]]:
+        if before_attempt is None:
+            rows = self.connection.execute(
+                "SELECT * FROM attempts WHERE node_id=? ORDER BY attempt_number", (node_id,)
+            ).fetchall()
+        else:
+            rows = self.connection.execute(
+                "SELECT * FROM attempts WHERE node_id=? AND attempt_number < ? ORDER BY attempt_number",
+                (node_id, before_attempt),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def unclaim_transient(self, node_id: str, attempt: int, reason: str) -> None:
+        """Roll back an unstarted claim after a transient network error without burning an attempt."""
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute(
+                "DELETE FROM attempts WHERE node_id=? AND attempt_number=? AND status='claimed'",
+                (node_id, attempt),
+            )
+            prev_attempts = max(0, attempt - 1)
+            restored_status = "queued" if prev_attempts == 0 else "retry-pending"
+            self.connection.execute(
+                """UPDATE issues SET status=?, attempts=?, lease_started_at=NULL, lease_owner=NULL,
+                   pid=NULL, summary=? WHERE node_id=?""",
+                (restored_status, prev_attempts, f"transient preflight deferred: {reason[:200]}", node_id),
+            )
+            self._event(node_id, "transient_claim_rolled_back", {"attempt": attempt, "reason": reason[:200]})
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def previous_attempt_context(self, node_id: str, attempt: int) -> dict[str, Any] | None:
+        if attempt <= 1:
+            return None
+        row = self.connection.execute(
+            "SELECT attempt_number, status, summary, failure_patch_path FROM attempts WHERE node_id=? AND attempt_number=?",
+            (node_id, attempt - 1),
+        ).fetchone()
+        if row is None or row["status"] not in {"failed", "rejected", "needs-human"}:
+            return None
+        return {
+            "attempt_number": int(row["attempt_number"]),
+            "status": str(row["status"]),
+            "summary": str(row["summary"] or "").strip(),
+            "failure_patch_path": row["failure_patch_path"],
+        }
+
+    def has_active_conflict_resolution(
+        self,
+        repository: str,
+        *,
+        exclude_node_id: str | None = None,
+    ) -> bool:
+        rows = self.connection.execute(
+            """SELECT node_id, attempts, status FROM issues
+               WHERE repository=? AND status IN ('retry-pending', 'claimed', 'running')""",
+            (repository,),
+        ).fetchall()
+        for row in rows:
+            nid = str(row["node_id"])
+            if exclude_node_id and nid == exclude_node_id:
+                continue
+            att = int(row["attempts"])
+            next_attempt = att + 1 if row["status"] == "retry-pending" else att
+            if self.conflict_context_for_attempt(nid, next_attempt) is not None:
+                return True
+        return False
+
+    def ci_rerun_count(self, node_id: str, head_sha: str) -> int:
+        rows = self.connection.execute(
+            "SELECT detail FROM events WHERE node_id=? AND kind='ci_auto_rerun'",
+            (node_id,),
+        ).fetchall()
+        count = 0
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(detail, dict) and (not head_sha or detail.get("head_sha") == head_sha):
+                count += 1
+        return count
+
+    def record_ci_rerun(
+        self,
+        node_id: str,
+        head_sha: str,
+        run_ids: list[str] | None = None,
+        *,
+        at: dt.datetime | None = None,
+    ) -> int:
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute(
+                "INSERT INTO events(node_id, at, kind, detail) VALUES (?, ?, 'ci_auto_rerun', ?)",
+                (
+                    node_id,
+                    iso(at),
+                    json.dumps({"head_sha": head_sha, "run_ids": list(run_ids or [])}, ensure_ascii=False, sort_keys=True),
+                ),
+            )
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+        return self.ci_rerun_count(node_id, head_sha)
+
+    def pr_last_updated_at(self, node_id: str, attempt: int) -> dt.datetime | None:
+        rows = self.connection.execute(
+            """SELECT at, kind, detail FROM events
+               WHERE node_id=? AND kind IN ('finished', 'pr_conflict_auto_merged', 'ci_auto_rerun')
+               ORDER BY id DESC""",
+            (node_id,),
+        ).fetchall()
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"])
+            except json.JSONDecodeError:
+                detail = {}
+            if row["kind"] == "finished":
+                if detail.get("attempt") == attempt and detail.get("status") == "pr-open":
+                    return parse_time(str(row["at"]))
+            else:
+                return parse_time(str(row["at"]))
+        return None
+
+    def has_pending_or_active_work(self) -> bool:
+        count = int(self.connection.execute(
+            """SELECT COUNT(*) FROM issues
+               WHERE status IN ('queued', 'retry-pending', 'claimed', 'running', 'publish-pending', 'pr-open')"""
+        ).fetchone()[0])
+        if count > 0:
+            return True
+        return any(
+            state.get("status") == "resolving"
+            for state in self.all_branch_sync_states().values()
+        )
+
+    def extend_active_timers(self, delta_seconds: float) -> int:
+        """Shift active worker lease/heartbeat timestamps forward after a host system sleep gap."""
+        if delta_seconds <= 0:
+            return 0
+        delta = dt.timedelta(seconds=int(delta_seconds))
+        adjusted = 0
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            for row in self.connection.execute(
+                "SELECT node_id, lease_started_at FROM issues WHERE status IN ('claimed', 'running')"
+            ).fetchall():
+                if row["lease_started_at"]:
+                    shifted = iso(parse_time(str(row["lease_started_at"])) + delta)
+                    self.connection.execute(
+                        "UPDATE issues SET lease_started_at=? WHERE node_id=?",
+                        (shifted, row["node_id"]),
+                    )
+            for row in self.connection.execute(
+                "SELECT node_id, attempt_number, lease_started_at, last_heartbeat FROM attempts WHERE status IN ('claimed', 'running')"
+            ).fetchall():
+                new_lease = (
+                    iso(parse_time(str(row["lease_started_at"])) + delta)
+                    if row["lease_started_at"] else None
+                )
+                new_hb = (
+                    iso(parse_time(str(row["last_heartbeat"])) + delta)
+                    if row["last_heartbeat"] else None
+                )
+                self.connection.execute(
+                    "UPDATE attempts SET lease_started_at=COALESCE(?, lease_started_at), last_heartbeat=COALESCE(?, last_heartbeat) "
+                    "WHERE node_id=? AND attempt_number=?",
+                    (new_lease, new_hb, row["node_id"], row["attempt_number"]),
+                )
+                adjusted += 1
+            for repo_name, state in self.all_branch_sync_states().items():
+                if state.get("status") != "resolving":
+                    continue
+                updated = dict(state)
+                for field in ("started_at", "last_heartbeat"):
+                    if isinstance(updated.get(field), str) and updated[field]:
+                        try:
+                            updated[field] = iso(parse_time(updated[field]) + delta)
+                        except WatcherError:
+                            pass
+                self.set_branch_sync_state(repo_name, updated)
+                adjusted += 1
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+        return adjusted
+
     def conflict_resolution_count(self, node_id: str) -> int:
         row = self.connection.execute(
             "SELECT COUNT(*) FROM events WHERE node_id=? AND kind='pr_conflict_requeued'",
@@ -999,6 +1678,12 @@ class Ledger:
                 raise WatcherError("the recorded Orca worker is still running")
         if discard:
             cleanup_attempt(repo, attempt, force=True, orca_cli=orca_cli)
+        for older in self.historical_attempts(issue["node_id"], before_attempt=int(issue["attempts"])):
+            if older.get("worktree_path"):
+                try:
+                    cleanup_attempt(repo, older, force=True, orca_cli=orca_cli)
+                except WatcherError:
+                    pass
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             if row:
@@ -1011,6 +1696,7 @@ class Ledger:
                    pid=NULL, summary=NULL, returncode=NULL, log_path=NULL WHERE node_id=?""", (issue["node_id"],),
             )
             self._event(issue["node_id"], "retry_requested", {"discarded": discard})
+            self.clear_batch_circuit_breaker()
             self.connection.execute("COMMIT")
         except Exception:
             self.connection.execute("ROLLBACK")
@@ -1042,6 +1728,12 @@ class Ledger:
             if state and worker_state(state) == "running":
                 raise WatcherError("the recorded Orca worker is still running")
         cleanup_attempt(repo, attempt, force=True, orca_cli=orca_cli)
+        for older in self.historical_attempts(issue["node_id"], before_attempt=int(issue["attempts"])):
+            if older.get("worktree_path"):
+                try:
+                    cleanup_attempt(repo, older, force=True, orca_cli=orca_cli)
+                except WatcherError:
+                    pass
         summary = "explicitly discarded after confirming no live worker"
         self.connection.execute("BEGIN IMMEDIATE")
         try:
@@ -1261,6 +1953,8 @@ class Ledger:
                 "waiting_on_conflict_groups": waiting_on_conflict_groups,
             },
             "branch_sync": self.all_branch_sync_states(),
+            "auto_stashes": self.all_auto_stash_states(),
+            "batch_circuit_breaker": self.batch_circuit_breaker(),
             "issues": issues,
         }
 
@@ -1281,17 +1975,46 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def command(argv: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def command(
+    argv: list[str],
+    cwd: Path | None = None,
+    *,
+    timeout: float | None = DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
+    environment.setdefault("GIT_TERMINAL_PROMPT", "0")
+    environment.setdefault("GH_PROMPT_DISABLED", "1")
+    environment.setdefault("GCM_INTERACTIVE", "never")
     is_github = Path(argv[0]).name == "gh"
     if is_github:
         environment.setdefault("GODEBUG", "http2client=0")
     attempts = 3 if is_github else 1
+    result: subprocess.CompletedProcess[str] | None = None
     for attempt in range(attempts):
-        result = subprocess.run(argv, cwd=cwd, env=environment, check=False, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if result.returncode == 0 or "EOF" not in result.stderr or attempt == attempts - 1:
+        try:
+            result = subprocess.run(
+                argv,
+                cwd=cwd,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out = exc.stdout if isinstance(exc.stdout, str) else ""
+            err = exc.stderr if isinstance(exc.stderr, str) else ""
+            msg = f"{err.strip()} (command timed out after {timeout}s)".strip()
+            result = subprocess.CompletedProcess(argv, 124, out, msg)
+        if (
+            result.returncode == 0
+            or attempt == attempts - 1
+            or ("EOF" not in result.stderr and not is_transient_network_error(result.stderr))
+        ):
             return result
+    assert result is not None
     return result
 
 
@@ -1660,9 +2383,18 @@ def list_issues(repository: dict[str, Any], login: str,
                 and (created_through is None or created <= created_through)):
             issue["repository"] = slug
             issue["depends_on"] = parse_issue_dependencies(str(issue.get("body", "")), slug)
-            issue["conflict_groups"] = parse_issue_conflict_groups(
+            explicit_groups = parse_issue_conflict_groups(
                 str(issue.get("body", "")), labels=issue.get("labels")
             )
+            if not explicit_groups:
+                repo_path_val = repository.get("repo_path")
+                repo_path_obj = Path(repo_path_val) if isinstance(repo_path_val, (str, Path)) else None
+                explicit_groups = infer_repo_path_conflict_groups(
+                    repo_path_obj,
+                    str(issue.get("title", "")),
+                    str(issue.get("body", "")),
+                )
+            issue["conflict_groups"] = explicit_groups
             eligible.append(issue)
     return eligible
 
@@ -1820,6 +2552,7 @@ def verified_receipt(
     output: str = "",
     *,
     worker_mode: str = "standard",
+    require_repair_ledger: bool | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     if receipt is None:
         return "failed", invalid_receipt_summary(output), {}
@@ -1830,15 +2563,55 @@ def verified_receipt(
         return "needs-human", "receipt does not match the coordinator-assigned run, worktree, and branch", {}
     fields = {"base_sha": receipt.get("base_sha"), "head_sha": receipt.get("head_sha")}
     if status == "ready-for-review":
+        is_conflict_round = isinstance(run.get("conflict_context"), dict) and bool(
+            run["conflict_context"].get("pr_url")
+        )
+        effective_require_ledger = (
+            (worker_mode != "lite") and (require_repair_ledger is not False) and (not is_conflict_round)
+            if require_repair_ledger is None or worker_mode == "lite"
+            else bool(require_repair_ledger)
+        )
         try:
             validate_attempt(
                 repository["repo_path"],
                 {**expected, **fields, "orca_worktree_id": run.get("orca_worktree_id")},
-                require_repair_ledger=(worker_mode != "lite"),
+                require_repair_ledger=effective_require_ledger,
             )
         except WatcherError as exc:
             return "needs-human", f"unverified success receipt: {exc}", fields
     return status, receipt["summary"], fields if status == "ready-for-review" else {}
+
+
+def _prompt_unattended_and_retry_tail(run: dict[str, Any], policy: dict[str, Any]) -> str:
+    extras: list[str] = []
+    if policy.get("unattended_decisions"):
+        extras.append(
+            "Unattended autonomous mode: Do NOT pause in the terminal waiting for interactive human answers. "
+            "For minor or low/medium-risk implementation details not explicitly specified in the Issue, "
+            "make the most idiomatic conservative choice matching existing repository conventions, complete the work, "
+            "and briefly note key assumptions in `summary`. Only emit `status: \"needs-human\"` immediately "
+            "(without stalling) when blocked by high-risk operations, missing secrets, or fundamental ambiguity. "
+        )
+    prev = run.get("previous_attempt")
+    if isinstance(prev, dict) and prev.get("summary"):
+        patch_note = ""
+        patch_file = prev.get("failure_patch_path")
+        if isinstance(patch_file, str) and patch_file and Path(patch_file).is_file():
+            patch_note = (
+                f" A diff archive from that attempt is available at `{patch_file}` — inspect it to reuse "
+                "valid progress or avoid repeating a dead-end approach."
+            )
+        extras.append(
+            f"Previous attempt #{prev.get('attempt_number')} ended with `{prev.get('status')}`: "
+            f"{str(prev['summary'])[:260]}.{patch_note} Do not repeat the same failure loop. "
+        )
+    receipt_file = run.get("receipt_file")
+    if isinstance(receipt_file, str) and receipt_file:
+        extras.append(
+            f"Before emitting the terminal receipt, also write the exact receipt JSON object to `{receipt_file}` "
+            "(creating parent directories if needed) so terminal scrollback truncation can never lose your result. "
+        )
+    return "".join(extras)
 
 
 def prompt_for(run: dict[str, Any], config: dict[str, Any]) -> str:
@@ -1846,6 +2619,7 @@ def prompt_for(run: dict[str, Any], config: dict[str, Any]) -> str:
     publication = policy.get("publication", "auto-merge")
     worker_mode = policy.get("worker_mode", "standard")
     conflict_ctx = run.get("conflict_context")
+    tail_notes = _prompt_unattended_and_retry_tail(run, policy)
     if isinstance(conflict_ctx, dict) and conflict_ctx.get("pr_url"):
         pr_url = str(conflict_ctx["pr_url"])
         head_branch = str(conflict_ctx.get("head_branch") or "")
@@ -1867,7 +2641,7 @@ def prompt_for(run: dict[str, Any], config: dict[str, Any]) -> str:
                 "and commit cleanly; "
                 "4) run relevant tests to verify the resolved code. "
                 f"The coordinator will push your verified commit to `{head_branch}` to update {pr_url} and auto-merge once checks pass. "
-                "Do not push, create a new PR, merge, close, comment, or relabel Issues yourself. "
+                f"Do not push, create a new PR, merge, close, comment, or relabel Issues yourself. {tail_notes}"
                 "Finish with exactly one single-line receipt using the literal prefix `AUTOPILOT_RESULT: `. "
                 "Example (replace the placeholders):\n"
                 "AUTOPILOT_RESULT: "
@@ -1889,11 +2663,10 @@ def prompt_for(run: dict[str, Any], config: dict[str, Any]) -> str:
             f"3) merge `origin/{base_branch}` into your current branch (`git merge origin/{base_branch}`), "
             f"resolve all merge conflicts while preserving both the Issue #{run['issue_number']} changes and the latest `{base_branch}` changes, "
             f"and commit the conflict resolution cleanly; "
-            f"4) run targeted and relevant broader tests plus an independent review of the resolved diff, "
-            f"and transition the repair ledger to AWAIT_PUBLICATION_APPROVAL. "
+            f"4) run targeted and relevant broader tests to verify the resolved diff. "
             f"Update the active Orca worktree comment at conflict-resolution and test checkpoints. "
             f"The coordinator will push your verified commit to `{head_branch}` to update {pr_url} and auto-merge once checks pass. "
-            "Do not push, create a new PR, merge, close, comment, or relabel Issues yourself. "
+            f"Do not push, create a new PR, merge, close, comment, or relabel Issues yourself. {tail_notes}"
             "Finish with exactly one single-line receipt using the literal prefix `AUTOPILOT_RESULT: `. "
             "Example (replace the placeholders):\n"
             "AUTOPILOT_RESULT: "
@@ -1929,7 +2702,7 @@ def prompt_for(run: dict[str, Any], config: dict[str, Any]) -> str:
             "3) run relevant tests/checks and ensure the working tree is clean; "
             "4) commit only the isolated task changes cleanly and record the final `git rev-parse HEAD` as `head_sha`. "
             "Stop on ambiguity, unsafe work, dependency upgrades, migrations, security/auth/payment changes, "
-            f"public API changes, destructive operations, or a broad diff. {handoff_note}"
+            f"public API changes, destructive operations, or a broad diff. {handoff_note}{tail_notes}"
             "Finish with exactly one single-line receipt using the literal prefix `AUTOPILOT_RESULT: `. "
             "Example (replace the placeholders):\n"
             "AUTOPILOT_RESULT: "
@@ -1947,7 +2720,7 @@ def prompt_for(run: dict[str, Any], config: dict[str, Any]) -> str:
         f"{policy.get('max_risk', 'medium')} in the isolated Orca worktree and verify it independently. "
         "Update the active Orca worktree comment at investigation, implementation, and test checkpoints. "
         "Stop on ambiguity, unsafe work, expansion, dependency upgrades, migrations, security/auth/payment changes, "
-        f"public API changes, destructive operations, or a broad diff. {handoff_note}"
+        f"public API changes, destructive operations, or a broad diff. {handoff_note}{tail_notes}"
         "Commit only the isolated task changes. Finish with exactly one single-line receipt "
         "using the literal prefix `AUTOPILOT_RESULT: `. Example (replace the placeholders):\n"
         "AUTOPILOT_RESULT: "
@@ -2028,9 +2801,62 @@ def preferred_worktree_base_branch(repo: Path) -> str | None:
     return branch if ahead > 0 and behind == 0 else None
 
 
+def _read_origin_head_branch_from_disk(repo: Path) -> str | None:
+    dot_git = repo / ".git"
+    git_dir = dot_git if dot_git.is_dir() else None
+    if git_dir is None:
+        return None
+    sym_head = git_dir / "refs" / "remotes" / "origin" / "HEAD"
+    if sym_head.is_file():
+        try:
+            text = sym_head.read_text(encoding="utf-8").strip()
+            if text.startswith("ref: refs/remotes/origin/"):
+                return text.removeprefix("ref: refs/remotes/origin/").strip() or None
+        except OSError:
+            return None
+    return None
+
+
+def _pin_canonical_base_branch(
+    repo: Path,
+    preferred: str | None,
+    configured_base: str | None = None,
+) -> str | None:
+    """Prevent child worktrees from accidentally branching off a user's temporary local branch
+    or stale dirty local branch when `origin/HEAD` (e.g. `main`) is configured.
+    """
+    canonical = (configured_base or "").strip() or _read_origin_head_branch_from_disk(repo)
+    if not canonical:
+        return preferred
+    current_res = command(["git", "-C", str(repo), "branch", "--show-current"])
+    current = current_res.stdout.strip() if current_res.returncode == 0 else ""
+    remote_ref = f"refs/remotes/origin/{canonical}"
+    local_ref = f"refs/heads/{canonical}"
+    has_remote = command(["git", "-C", str(repo), "rev-parse", "--verify", remote_ref]).returncode == 0
+    has_local = command(["git", "-C", str(repo), "rev-parse", "--verify", local_ref]).returncode == 0
+    if has_remote and has_local:
+        counts = _rev_list_counts(repo, local_ref, remote_ref)
+        if counts is not None:
+            ahead, behind = counts
+            if behind > 0 and ahead == 0:
+                return f"origin/{canonical}"
+            if ahead > 0 and behind == 0:
+                return canonical
+    if current != canonical:
+        if has_local:
+            return canonical
+        if has_remote:
+            return f"origin/{canonical}"
+    return preferred
+
+
 def create_blocked_worktree(config: dict[str, Any], repository: dict[str, Any], run: dict[str, Any],
                             summary: str) -> dict[str, Any]:
-    base_branch = preferred_worktree_base_branch(repository["repo_path"])
+    base_branch = _pin_canonical_base_branch(
+        repository["repo_path"],
+        preferred_worktree_base_branch(repository["repo_path"]),
+        repository.get("base_branch"),
+    )
     extra = ("--base-branch", base_branch) if base_branch else ()
     response = orca_call(
         config, "worktree", "create", "--repo", f"path:{repository['repo_path']}",
@@ -2079,9 +2905,14 @@ def dispatch_one(config: dict[str, Any], ledger: Ledger, run_id: str, run: dict[
         return {"url": run["url"], "status": "blocked"}
     repair_run_id = str(uuid.uuid4())
     run["run_id"] = repair_run_id
+    run["receipt_file"] = str(receipt_file_path(ledger.path, repair_run_id))
     conflict_ctx = ledger.conflict_context_for_attempt(run["node_id"], attempt)
     if conflict_ctx is not None:
         run["conflict_context"] = conflict_ctx
+    else:
+        prev_ctx = ledger.previous_attempt_context(run["node_id"], attempt)
+        if prev_ctx is not None:
+            run["previous_attempt"] = prev_ctx
     try:
         current = {item["id"]: item for item in list_issues(repository, github_login())}
         issue = current.get(run["node_id"])
@@ -2097,12 +2928,17 @@ def dispatch_one(config: dict[str, Any], ledger: Ledger, run_id: str, run: dict[
         )
         task_id = candidate_task_id
         agent = select_agent(issue, config)
-        base_branch = preferred_worktree_base_branch(repository["repo_path"])
+        base_branch = _pin_canonical_base_branch(
+            repository["repo_path"],
+            preferred_worktree_base_branch(repository["repo_path"]),
+            repository.get("base_branch"),
+        )
         base_args = ("--base-branch", base_branch) if base_branch else ()
         start_comment = (
             f"Resolving PR #{conflict_ctx.get('pr_number')} conflicts ({agent})"
             if conflict_ctx is not None else f"Starting {agent}"
         )
+        start_timeout_ms = str(int(config.get("worker_start_timeout_ms", DEFAULT_WORKER_START_TIMEOUT_MS)))
         response = orca_call(
             config, "orchestration", "worker-start", "--run", run_id, "--task", task_id,
             "--worktree", "new-child", "--repo", f"path:{repository['repo_path']}",
@@ -2110,7 +2946,7 @@ def dispatch_one(config: dict[str, Any], ledger: Ledger, run_id: str, run: dict[
             "--name", f"issue-{run['issue_number']}-attempt-{attempt}",
             "--display-name", f"#{run['issue_number']} {run['title']}",
             "--comment", start_comment, "--agent", agent, "--setup", config["orca"]["setup"],
-            "--timeout-ms", "60000",
+            "--timeout-ms", start_timeout_ms,
         )
         dispatch_id = nested_value(response, ("result", "dispatch", "id"),
                                    ("result", "dispatchId"), ("result", "worker", "dispatchId"))
@@ -2140,12 +2976,27 @@ def dispatch_one(config: dict[str, Any], ledger: Ledger, run_id: str, run: dict[
     except WatcherError as exc:
         summary = str(exc)
         task_id = locals().get("task_id")
+        worker_started = "response" in locals()
+        if (
+            not worker_started
+            and task_id is None
+            and not isinstance(exc, OrcaIdentityError)
+            and bool(config.get("policy", {}).get("transient_network_retry"))
+            and is_transient_network_error(summary)
+        ):
+            ledger.unclaim_transient(run["node_id"], attempt, summary)
+            return {
+                "url": run["url"],
+                "attempt": attempt,
+                "status": "queued",
+                "deferred_network": True,
+                "summary": summary,
+            }
         residual_dispatch = (find_named_string(exc.response, {"dispatchId", "dispatch_id"})
                              if isinstance(exc, OrcaCommandError) else None)
         stalled = (find_named_string(exc.response, {"lastError", "last_error"})
                    if isinstance(exc, OrcaCommandError) else None) == "agent_prompt_stalled"
         blocked = find_worktree(exc.response) if isinstance(exc, OrcaCommandError) else {}
-        worker_started = "response" in locals()
         if worker_started:
             local_worktree = locals().get("worktree")
             if isinstance(local_worktree, dict):
@@ -2253,12 +3104,33 @@ def worker_state(value: dict[str, Any]) -> str:
     return "running"
 
 
-def run_pre_merge_commands(worktree: Path, commands: list[str]) -> str | None:
+def run_pre_merge_commands(
+    worktree: Path,
+    commands: list[str],
+    *,
+    timeout: float | None = 600.0,
+) -> str | None:
+    env = os.environ.copy()
+    env.setdefault("CI", "1")
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GH_PROMPT_DISABLED", "1")
+    env.setdefault("GCM_INTERACTIVE", "never")
     for cmd in commands:
-        result = subprocess.run(
-            cmd, cwd=worktree, shell=True, check=False, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=worktree,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                shell=True,
+                check=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.TimeoutExpired:
+            return f"pre-merge verification timed out after {timeout}s (`{cmd}`)"
         if result.returncode != 0:
             detail = (result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}")
             return f"pre-merge verification failed (`{cmd}`): {detail[:240]}"
@@ -2367,7 +3239,10 @@ def try_clean_merge_pr_conflict(
     fetch = command(["git", "-C", str(worktree), "fetch", "origin", base_branch])
     if fetch.returncode != 0:
         return None
-    merge = command(["git", "-C", str(worktree), "merge", "--no-edit", f"origin/{base_branch}"])
+    merge = command([
+        "git", "-C", str(worktree), "-c", "commit.gpgsign=false",
+        "merge", "--no-edit", f"origin/{base_branch}",
+    ])
     if merge.returncode != 0:
         command(["git", "-C", str(worktree), "merge", "--abort"])
         return None
@@ -2793,7 +3668,7 @@ def sync_local_base_branch(
 
         last_subsumed, all_subsumed = _find_subsumed_local_prefix(repo, local_ref, remote_ref)
         if all_subsumed and last_subsumed is not None:
-            rebased = command(["git", "-C", str(repo), "rebase", "--onto", remote_ref, "HEAD"])
+            rebased = command(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "rebase", "--onto", remote_ref, "HEAD"])
             if rebased.returncode == 0:
                 return {
                     "status": "synced",
@@ -2809,7 +3684,7 @@ def sync_local_base_branch(
                 f"--merge-base={last_subsumed}", remote_ref, "HEAD",
             ])
             if subsumed_preflight.returncode == 0:
-                rebased = command(["git", "-C", str(repo), "rebase", "--onto", remote_ref, last_subsumed])
+                rebased = command(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "rebase", "--onto", remote_ref, last_subsumed])
                 if rebased.returncode == 0:
                     return _finish_rebased("auto-rebase-onto")
                 command(["git", "-C", str(repo), "rebase", "--abort"])
@@ -2828,7 +3703,7 @@ def sync_local_base_branch(
                 "remote_sha": remote_sha,
                 "reason": f"local {branch} has {ahead} unpushed commit(s) that conflict with origin/{branch}",
             }
-        rebased = command(["git", "-C", str(repo), "rebase", remote_ref])
+        rebased = command(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "rebase", remote_ref])
         if rebased.returncode == 0:
             return _finish_rebased("auto-rebase")
         command(["git", "-C", str(repo), "rebase", "--abort"])
@@ -2926,6 +3801,8 @@ def branch_sync_prompt(
     attempt: int,
     max_attempts: int,
     pre_merge_commands: list[str],
+    *,
+    receipt_file: Path | str | None = None,
 ) -> str:
     files_note = (
         f"Conflicting files detected by merge-tree: {', '.join(conflict_files)}."
@@ -2934,6 +3811,11 @@ def branch_sync_prompt(
     verify_note = (
         f"Run these verification commands before finishing: {'; '.join(pre_merge_commands)}."
         if pre_merge_commands else "Run the repository's relevant automated test suite before finishing."
+    )
+    receipt_file_note = (
+        f"Also write the exact JSON object (without the `AUTOPILOT_BRANCH_SYNC_RESULT: ` prefix) to `{receipt_file}` "
+        "before printing the receipt so long terminal logs cannot truncate your result.\n"
+        if receipt_file else ""
     )
     return (
         f"You are resolving a local base branch divergence for `{repository['repository']}` "
@@ -2953,7 +3835,7 @@ def branch_sync_prompt(
         "unmerged local work, never force-push, and never leave a rebase/merge in progress.\n"
         f"3. Ensure `git merge-base --is-ancestor {remote_sha} HEAD` succeeds and `git status --short` is clean.\n"
         f"4. {verify_note}\n"
-        "5. Output exactly one single-line receipt using the literal prefix `AUTOPILOT_BRANCH_SYNC_RESULT: `:\n"
+        f"5. {receipt_file_note}Output exactly one single-line receipt using the literal prefix `AUTOPILOT_BRANCH_SYNC_RESULT: `:\n"
         f'AUTOPILOT_BRANCH_SYNC_RESULT: {{"status":"resolved","branch":"{branch}","base_sha":"{remote_sha}",'
         '"head_sha":"<resolved HEAD SHA>","summary":"<concise summary>"}}\n'
         'If a semantic conflict requires human judgment or tests cannot pass, abort any in-progress rebase/merge '
@@ -3100,10 +3982,18 @@ def dispatch_branch_sync_worker(
     attempt_num = prior_attempts + 1
     agent = config["orca"]["default_agent"]
     pre_merge_commands = list(policy.get("pre_merge_commands", []))
+    bs_receipt_id = f"branch-sync-{repo_name.replace('/', '-')}-{branch}-{attempt_num}"
+    bs_receipt_file = receipt_file_path(ledger.path, bs_receipt_id)
+    try:
+        bs_receipt_file.unlink(missing_ok=True)
+    except OSError:
+        pass
     spec = branch_sync_prompt(
         repository, branch, local_sha, remote_sha, ahead, behind,
         conflict_files, attempt_num, max_resolutions, pre_merge_commands,
+        receipt_file=bs_receipt_file,
     )
+    start_timeout_ms = str(int(config.get("worker_start_timeout_ms", 60000)))
     try:
         task_resp = orca_call(
             config, "orchestration", "task-create", "--run", run_id,
@@ -3122,7 +4012,7 @@ def dispatch_branch_sync_worker(
             "--display-name", f"Sync {branch} divergence ({attempt_num}/{max_resolutions})",
             "--comment", f"Resolving local {branch} divergence ({agent})",
             "--agent", agent, "--setup", config["orca"]["setup"],
-            "--timeout-ms", "60000",
+            "--timeout-ms", start_timeout_ms,
         )
         dispatch_id = nested_value(
             response, ("result", "dispatch", "id"), ("result", "dispatchId"), ("result", "worker", "dispatchId"),
@@ -3176,6 +4066,7 @@ def dispatch_branch_sync_worker(
         "orca_worktree_id": worktree_id,
         "worktree_path": worktree_path,
         "worktree_branch": worktree_branch,
+        "receipt_run_id": bs_receipt_id,
         "started_at": iso(current),
         "last_heartbeat": iso(current),
         "output_digest": None,
@@ -3272,12 +4163,14 @@ def reconcile_branch_sync_workers(
         try:
             read_resp = orca_call(
                 config, "orchestration", "worker-read", "--dispatch", dispatch_id,
-                "--source", "auto", "--limit", "400",
+                "--source", "auto", "--limit", "600",
             )
             receipt_output = string_content(read_resp)
         except WatcherError:
             pass
         receipt = parse_branch_sync_receipt(receipt_output) if receipt_output else None
+        if receipt is None:
+            receipt = load_file_receipt(ledger.path, state.get("receipt_run_id"), branch_sync=True)
         try:
             orca_call(config, "orchestration", "worker-release", "--dispatch", dispatch_id)
         except WatcherError:
@@ -3431,37 +4324,34 @@ def _handle_repo_branch_sync_result(
     existing = ledger.branch_sync_state(repo_name)
     policy = config.get("policy", {})
     max_resolutions = int(policy.get("max_branch_sync_resolutions", 2))
+    auto_sync_pr = bool(policy.get("auto_sync_pr_on_protected_branch", False))
 
-    if status in {"synced", "up-to-date"}:
-        if sync_result.get("push_failed"):
-            branch = str(sync_result.get("branch") or "main")
-            local_sha = str(sync_result.get("local_sha") or _rev_sha(repo_path, f"refs/heads/{branch}") or "")
-            remote_sha = str(sync_result.get("remote_sha") or _rev_sha(repo_path, f"refs/remotes/origin/{branch}") or "")
-            push_failed_state = {
-                "repository": repo_name,
-                "repo_path": str(repo_path),
-                "branch": branch,
-                "status": "push-failed",
-                "divergence_key": f"{local_sha}:{remote_sha}",
-                "local_sha": local_sha,
-                "remote_sha": remote_sha,
-                "ahead": int(sync_result.get("ahead") or 0),
-                "behind": 0,
-                "attempts": int(existing.get("attempts", 0)) if existing else 0,
-                "max_attempts": max_resolutions,
-                "updated_at": iso(current),
-                "summary": f"host git push origin {branch} failed: {sync_result['push_failed']}",
-            }
-            ledger.set_branch_sync_state(repo_name, push_failed_state)
-            return {**sync_result, "branch_sync_state": push_failed_state}
-        if existing and existing.get("status") != "synced":
-            ledger.clear_branch_sync_state(repo_name)
-        return sync_result
-
-    if status == "push-failed":
-        branch = str(sync_result.get("branch") or "main")
+    def _record_push_failure(branch: str, push_err: str, behind_count: int) -> dict[str, Any]:
         local_sha = str(sync_result.get("local_sha") or _rev_sha(repo_path, f"refs/heads/{branch}") or "")
         remote_sha = str(sync_result.get("remote_sha") or _rev_sha(repo_path, f"refs/remotes/origin/{branch}") or "")
+        if auto_sync_pr and local_sha and is_protected_branch_push_error(push_err):
+            sync_pr = _try_open_protected_branch_sync_pr(repository, branch, local_sha)
+            if sync_pr is not None:
+                sync_pr_state = {
+                    "repository": repo_name,
+                    "repo_path": str(repo_path),
+                    "branch": branch,
+                    "status": "sync-pr-open",
+                    "divergence_key": f"{local_sha}:{remote_sha}",
+                    "local_sha": local_sha,
+                    "remote_sha": remote_sha,
+                    "ahead": int(sync_result.get("ahead") or 0),
+                    "behind": behind_count,
+                    "pr_url": sync_pr["pr_url"],
+                    "pr_number": sync_pr.get("pr_number"),
+                    "sync_branch": sync_pr["sync_branch"],
+                    "attempts": int(existing.get("attempts", 0)) if existing else 0,
+                    "max_attempts": max_resolutions,
+                    "updated_at": iso(current),
+                    "summary": f"direct push to {branch} is protected; opened sync PR {sync_pr['pr_url']}",
+                }
+                ledger.set_branch_sync_state(repo_name, sync_pr_state)
+                return {**sync_result, "branch_sync_state": sync_pr_state}
         push_failed_state = {
             "repository": repo_name,
             "repo_path": str(repo_path),
@@ -3471,14 +4361,30 @@ def _handle_repo_branch_sync_result(
             "local_sha": local_sha,
             "remote_sha": remote_sha,
             "ahead": int(sync_result.get("ahead") or 0),
-            "behind": int(sync_result.get("behind") or 0),
+            "behind": behind_count,
             "attempts": int(existing.get("attempts", 0)) if existing else 0,
             "max_attempts": max_resolutions,
             "updated_at": iso(current),
-            "summary": f"host git push origin {branch} failed: {sync_result.get('reason') or 'push rejected'}",
+            "summary": f"host git push origin {branch} failed: {push_err}",
         }
         ledger.set_branch_sync_state(repo_name, push_failed_state)
         return {**sync_result, "branch_sync_state": push_failed_state}
+
+    if status in {"synced", "up-to-date"}:
+        if sync_result.get("push_failed"):
+            branch = str(sync_result.get("branch") or "main")
+            return _record_push_failure(branch, str(sync_result["push_failed"]), 0)
+        if existing and existing.get("status") != "synced":
+            ledger.clear_branch_sync_state(repo_name)
+        return sync_result
+
+    if status == "push-failed":
+        branch = str(sync_result.get("branch") or "main")
+        return _record_push_failure(
+            branch,
+            str(sync_result.get("reason") or "push rejected"),
+            int(sync_result.get("behind") or 0),
+        )
 
     if status == "diverged" and sync_result.get("conflict"):
         if run_id is not None:
@@ -3489,6 +4395,384 @@ def _handle_repo_branch_sync_result(
         return sync_result
 
     return sync_result
+
+
+def _porcelain_paths(porcelain_output: str) -> list[str]:
+    paths: list[str] = []
+    for raw_line in porcelain_output.splitlines():
+        if len(raw_line) < 4:
+            continue
+        entry = raw_line[3:].strip()
+        if " -> " in entry:
+            entry = entry.split(" -> ", 1)[1].strip()
+        entry = entry.strip('"')
+        if entry:
+            paths.append(entry)
+    return paths
+
+
+def _has_conflict_markers(repo: Path, rel_paths: list[str]) -> bool:
+    marker_re = re.compile(rb"^(?:<{7}|={7}|>{7})(?: |\r?\n|$)", re.MULTILINE)
+    for rel in rel_paths:
+        target = repo / rel
+        if not target.is_file():
+            continue
+        try:
+            if target.stat().st_size > 2 * 1024 * 1024:
+                continue
+            data = target.read_bytes()
+        except OSError:
+            continue
+        if marker_re.search(data):
+            return True
+    return False
+
+
+def auto_reconcile_dirty_local_worktree(
+    config: dict[str, Any],
+    ledger: Ledger,
+    repository: dict[str, Any],
+    base_branch: str | None = None,
+    *,
+    at: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Automatically commit & push valid uncommitted local changes on the base branch,
+    or safely stash broken/sensitive drafts so unattended PR merges and sync never stall.
+    """
+    policy = config.get("policy", {})
+    if not bool(policy.get("auto_clean_local_worktree", False)):
+        return None
+    repo_path = Path(repository["repo_path"])
+    if not repo_path.is_dir():
+        return None
+    current = at or now()
+    if active_local_dev_lock(repo_path, at=current) is not None:
+        return None
+    if _git_operation_in_progress(repo_path):
+        return None
+    branch = _resolve_local_base_branch(repo_path, base_branch)
+    if not branch:
+        return None
+    cur_res = command(["git", "-C", str(repo_path), "branch", "--show-current"])
+    if cur_res.returncode != 0 or cur_res.stdout.strip() != branch:
+        return None
+    dirty_res = command(["git", "-C", str(repo_path), "status", "--porcelain"])
+    if dirty_res.returncode != 0 or not dirty_res.stdout.strip():
+        return None
+
+    rel_paths = _porcelain_paths(dirty_res.stdout)
+    if not rel_paths:
+        return None
+
+    repo_name = str(repository["repository"])
+    pre_merge_commands = list(policy.get("pre_merge_commands", []))
+    auto_push = bool(policy.get("auto_push_local_branch", True))
+
+    stash_reason: str | None = None
+    sensitive = [p for p in rel_paths if SENSITIVE_WORKTREE_PATH_RE.search(p.replace("\\", "/"))]
+    if sensitive:
+        stash_reason = f"sensitive local file(s) excluded from auto-commit ({', '.join(sensitive[:3])})"
+    elif _has_conflict_markers(repo_path, rel_paths):
+        stash_reason = "unresolved conflict markers detected in uncommitted files"
+    elif pre_merge_commands:
+        check_err = run_pre_merge_commands(repo_path, pre_merge_commands)
+        if check_err is not None:
+            stash_reason = check_err
+
+    if stash_reason is None:
+        staged = command(["git", "-C", str(repo_path), "add", "-A"])
+        if staged.returncode == 0:
+            committed = command([
+                "git", "-C", str(repo_path), "-c", "commit.gpgsign=false",
+                "commit", "-m", "chore: 自动提交本地未同步改动",
+            ])
+            if committed.returncode == 0:
+                sync_res = sync_local_base_branch(
+                    repo_path, branch, fetch=True, auto_push=auto_push,
+                )
+                return {
+                    "action": "auto-committed",
+                    "branch": branch,
+                    "files": len(rel_paths),
+                    "sync": sync_res,
+                }
+            stash_reason = committed.stderr.strip() or committed.stdout.strip() or "git commit failed"
+            command(["git", "-C", str(repo_path), "reset"])
+        else:
+            stash_reason = staged.stderr.strip() or "git add failed"
+
+    stamp = current.strftime("%Y%m%dT%H%M%SZ")
+    stash_label = f"autopilot-auto-stash:{repo_name}:{stamp}"
+    stashed = command(["git", "-C", str(repo_path), "stash", "push", "-u", "-m", stash_label])
+    if stashed.returncode != 0:
+        return {"action": "stash-failed", "branch": branch, "reason": stashed.stderr.strip()}
+    stash_state = {
+        "repository": repo_name,
+        "repo_path": str(repo_path),
+        "branch": branch,
+        "stash_label": stash_label,
+        "status": "stashed",
+        "reason": stash_reason or "uncommitted draft stashed for unattended merge safety",
+        "created_at": iso(current),
+        "updated_at": iso(current),
+    }
+    ledger.set_auto_stash_state(repo_name, stash_state)
+    return {"action": "auto-stashed", **stash_state}
+
+
+def restore_idle_auto_stashes(
+    config: dict[str, Any],
+    ledger: Ledger,
+    *,
+    at: dt.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Restore any temporarily stashed local drafts once all unattended work has drained."""
+    if ledger.has_pending_or_active_work():
+        return []
+    current = at or now()
+    restored: list[dict[str, Any]] = []
+    for repo_name, state in ledger.all_auto_stash_states().items():
+        if state.get("status") != "stashed":
+            continue
+        repo_path = Path(str(state.get("repo_path") or ""))
+        branch = str(state.get("branch") or "")
+        stash_label = str(state.get("stash_label") or "")
+        if not repo_path.is_dir() or not branch or not stash_label:
+            continue
+        if active_local_dev_lock(repo_path, at=current) is not None or _git_operation_in_progress(repo_path):
+            continue
+        cur_res = command(["git", "-C", str(repo_path), "branch", "--show-current"])
+        if cur_res.returncode != 0 or cur_res.stdout.strip() != branch:
+            continue
+        dirty_res = command(["git", "-C", str(repo_path), "status", "--porcelain"])
+        if dirty_res.returncode != 0 or dirty_res.stdout.strip():
+            continue
+        list_res = command(["git", "-C", str(repo_path), "stash", "list", "--format=%gd%x09%s"])
+        if list_res.returncode != 0:
+            continue
+        stash_ref: str | None = None
+        for line in list_res.stdout.splitlines():
+            if "\t" in line:
+                ref_part, subj_part = line.split("\t", 1)
+                if stash_label in subj_part:
+                    stash_ref = ref_part.strip()
+                    break
+        if not stash_ref:
+            ledger.clear_auto_stash_state(repo_name)
+            continue
+        applied = command(["git", "-C", str(repo_path), "stash", "apply", stash_ref])
+        if applied.returncode == 0:
+            command(["git", "-C", str(repo_path), "stash", "drop", stash_ref])
+            ledger.clear_auto_stash_state(repo_name)
+            restored.append({"repository": repo_name, "branch": branch, "status": "restored", "stash_label": stash_label})
+        else:
+            # Working tree was verified 100% clean right before apply; reset failed apply cleanly and keep stash intact.
+            command(["git", "-C", str(repo_path), "reset", "--hard", "HEAD"])
+            command(["git", "-C", str(repo_path), "clean", "-fd"])
+            conflict_state = {
+                **state,
+                "status": "restore-conflict",
+                "stash_ref": stash_ref,
+                "updated_at": iso(current),
+                "summary": (
+                    f"Overnight PRs merged cleanly; draft `{stash_label}` ({stash_ref}) conflicts with new {branch} "
+                    "commits and remains safely preserved in `git stash list`."
+                ),
+            }
+            ledger.set_auto_stash_state(repo_name, conflict_state)
+            restored.append(conflict_state)
+    return restored
+
+
+def _try_open_protected_branch_sync_pr(
+    repository: dict[str, Any],
+    branch: str,
+    local_sha: str,
+) -> dict[str, Any] | None:
+    """When direct push to `main` is rejected by GitHub branch protection, push to a sync branch and open a PR."""
+    repo_path = Path(repository["repo_path"])
+    slug = str(repository["repository"])
+    sync_branch = f"autopilot/sync-{branch}-{local_sha[:8]}"
+    pushed = command(["git", "-C", str(repo_path), "push", "-u", "origin", f"refs/heads/{branch}:refs/heads/{sync_branch}"])
+    if pushed.returncode != 0:
+        return None
+    existing = find_existing_open_pr(slug, sync_branch)
+    if existing is not None:
+        return {**existing, "sync_branch": sync_branch}
+    title = f"chore: sync local {branch} commits ({local_sha[:8]})"
+    body = f"Automated branch sync for local commits on `{branch}` (`{local_sha}`) where direct push is protected."
+    created = command([
+        "gh", "pr", "create", "--repo", slug, "--base", branch, "--head", sync_branch,
+        "--title", title, "--body", body,
+    ])
+    if created.returncode != 0:
+        found = find_existing_open_pr(slug, sync_branch)
+        return {**found, "sync_branch": sync_branch} if found else None
+    found = find_existing_open_pr(slug, sync_branch)
+    if found is not None:
+        return {**found, "sync_branch": sync_branch}
+    pr_url = next((line.strip() for line in reversed(created.stdout.splitlines())
+                   if line.strip().startswith("https://github.com/")), "")
+    if not pr_url:
+        return None
+    return {"pr_number": None, "pr_url": pr_url, "sync_branch": sync_branch}
+
+
+def repo_has_github_workflows(repo_path: Path) -> bool:
+    wf_dir = repo_path / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return False
+    try:
+        return any(
+            p.is_file() and p.suffix.lower() in {".yml", ".yaml"}
+            for p in wf_dir.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def extract_failed_workflow_run_ids(rollup: Any) -> list[str]:
+    if not isinstance(rollup, list):
+        return []
+    run_ids: list[str] = []
+    for item in rollup:
+        if not isinstance(item, dict):
+            continue
+        conclusion = str(item.get("conclusion") or "").upper()
+        state = str(item.get("state") or item.get("status") or "").upper()
+        if conclusion not in CI_FAILURE_CONCLUSIONS and state not in CI_FAILURE_CONCLUSIONS:
+            continue
+        for url_field in ("detailsUrl", "url", "targetUrl"):
+            val = item.get(url_field)
+            if isinstance(val, str) and val:
+                match = GITHUB_ACTIONS_RUN_URL_RE.search(val)
+                if match and match.group(1) not in run_ids:
+                    run_ids.append(match.group(1))
+    return run_ids
+
+
+def reconcile_pending_publications(
+    config: dict[str, Any],
+    ledger: Ledger,
+) -> list[dict[str, Any]]:
+    """Retry PR push/creation with zero AI tokens for locally verified runs deferred by network blips."""
+    published: list[dict[str, Any]] = []
+    for attempt in ledger.pending_publication_attempts():
+        repository = next(
+            (item for item in config["repositories"] if item["repository"] == attempt["repository"]),
+            None,
+        )
+        if repository is None:
+            continue
+        conflict_ctx = ledger.conflict_context_for_attempt(
+            attempt["node_id"], int(attempt["attempt_number"])
+        )
+        base_summary = str(attempt.get("summary") or "verified local repair")
+        try:
+            if conflict_ctx is not None:
+                pr_info = publish_conflict_resolution_pr(config, repository, attempt, conflict_ctx)
+            else:
+                pr_info = publish_attempt_pr(config, repository, attempt, base_summary)
+        except WatcherError as exc:
+            if is_transient_network_error(str(exc)):
+                continue
+            fail_summary = f"automatic PR publication failed: {exc}"
+            ledger.finish(attempt["node_id"], int(attempt["attempt_number"]), "needs-human", summary=fail_summary)
+            published.append({"url": attempt["url"], "status": "needs-human", "summary": fail_summary})
+            continue
+        if conflict_ctx is not None:
+            new_summary = f"PR conflict resolved and updated ({pr_info['pr_url']})"
+        else:
+            new_summary = f"PR opened after network recovery ({pr_info['pr_url']})"
+        ledger.finish(
+            attempt["node_id"],
+            int(attempt["attempt_number"]),
+            "pr-open",
+            summary=new_summary,
+            **pr_info,
+        )
+        if attempt.get("orca_worktree_id"):
+            try:
+                orca_call(
+                    config, "worktree", "set", "--worktree", f"id:{attempt['orca_worktree_id']}",
+                    "--workspace-status", "in-review", "--comment", f"pr-open: {new_summary[:180]}",
+                )
+            except WatcherError:
+                pass
+        published.append({"url": attempt["url"], "status": "pr-open", "pr_url": pr_info["pr_url"], "summary": new_summary})
+    return published
+
+
+def _cleanup_historical_attempt_worktrees(
+    repo_path: str | Path,
+    ledger: Ledger,
+    node_id: str,
+    before_attempt: int,
+    orca_cli: str | Path | None,
+) -> None:
+    for hist in ledger.historical_attempts(node_id, before_attempt=before_attempt):
+        if not hist.get("worktree_path") and not hist.get("orca_worktree_id"):
+            continue
+        try:
+            cleanup_attempt(repo_path, hist, force=True, orca_cli=orca_cli)
+        except WatcherError:
+            pass
+
+
+def _reconcile_protected_sync_prs(
+    config: dict[str, Any],
+    ledger: Ledger,
+    *,
+    at: dt.datetime,
+) -> list[dict[str, Any]]:
+    policy = config.get("policy", {})
+    if policy.get("publication", "auto-merge") != "auto-merge":
+        return []
+    require_ci = bool(policy.get("require_ci", True))
+    merge_method = str(policy.get("merge_method", "squash"))
+    settled: list[dict[str, Any]] = []
+    for repo_name, state in ledger.all_branch_sync_states().items():
+        if state.get("status") != "sync-pr-open":
+            continue
+        pr_url = state.get("pr_url")
+        if not isinstance(pr_url, str) or not pr_url:
+            continue
+        try:
+            pr = github_pr_view(pr_url)
+        except WatcherError:
+            continue
+        pr_state = str(pr.get("state") or "").upper()
+        repo_path = Path(str(state.get("repo_path") or ""))
+        branch = str(state.get("branch") or "main")
+        if pr_state == "MERGED":
+            ledger.clear_branch_sync_state(repo_name)
+            if repo_path.is_dir():
+                sync_local_base_branch(repo_path, branch, fetch=True, auto_push=False)
+            settled.append({"repository": repo_name, "status": "sync-pr-merged", "pr_url": pr_url})
+            continue
+        if pr_state == "CLOSED":
+            closed_state = {**state, "status": "needs-human", "updated_at": iso(at),
+                            "summary": f"protected-branch sync PR was closed without merging: {pr_url}"}
+            ledger.set_branch_sync_state(repo_name, closed_state)
+            settled.append(closed_state)
+            continue
+        if pr_state != "OPEN":
+            continue
+        if str(pr.get("mergeable") or "").upper() in {"CONFLICTING", "UNKNOWN"}:
+            continue
+        if require_ci:
+            ci_state, _ = evaluate_pr_checks(pr.get("statusCheckRollup"))
+            if ci_state != "passed":
+                continue
+        try:
+            merge_github_pr(pr_url, merge_method)
+        except WatcherError:
+            continue
+        ledger.clear_branch_sync_state(repo_name)
+        if repo_path.is_dir():
+            sync_local_base_branch(repo_path, branch, fetch=True, auto_push=False)
+        settled.append({"repository": repo_name, "status": "sync-pr-merged", "pr_url": pr_url})
+    return settled
 
 
 def reconcile_pull_requests(
@@ -3506,11 +4790,21 @@ def reconcile_pull_requests(
     auto_push_local_branch = bool(
         policy.get("auto_push_local_branch", publication == "auto-merge")
     )
+    transient_retry = bool(policy.get("transient_network_retry", False))
+    ci_grace_seconds = int(policy.get("ci_registration_grace_seconds", 90))
+    ci_pending_timeout = int(policy.get("ci_pending_timeout_seconds", 0))
+    max_ci_reruns = int(policy.get("max_ci_reruns", 0))
+    max_batch_failures = int(policy.get("max_consecutive_batch_failures", 0))
     pre_merge_commands = list(policy.get("pre_merge_commands", []))
     orca_cli = config.get("orca", {}).get("cli")
     current = at or now()
     updated: list[dict[str, Any]] = []
     synced_repos: set[Path] = set()
+    merged_repos_this_tick: set[str] = set()
+    conflict_queued_repos_this_tick: set[str] = set()
+
+    _reconcile_protected_sync_prs(config, ledger, at=current)
+
     for attempt in ledger.open_pr_attempts():
         pr_url = attempt.get("pr_url")
         if not pr_url:
@@ -3519,12 +4813,14 @@ def reconcile_pull_requests(
                            if item["repository"] == attempt["repository"]), None)
         if repository is None:
             continue
+        repo_slug = str(repository["repository"])
         try:
             pr = github_pr_view(pr_url)
         except WatcherError:
             continue
         pr_state = str(pr.get("state", "")).upper()
         if pr_state == "MERGED":
+            merged_repos_this_tick.add(repo_slug)
             try:
                 close_github_issue(attempt["url"])
             except WatcherError:
@@ -3533,18 +4829,34 @@ def reconcile_pull_requests(
                 attempt["node_id"], attempt["attempt_number"], "merged",
                 summary=f"PR merged: {pr_url}", merged_at=iso(current),
             )
+            ledger.record_batch_outcome(
+                attempt["node_id"], succeeded=True,
+                max_consecutive_failures=max_batch_failures, at=current,
+            )
             try:
                 cleanup_attempt(repository["repo_path"], attempt, force=True, orca_cli=orca_cli)
             except WatcherError:
                 pass
+            _cleanup_historical_attempt_worktrees(
+                repository["repo_path"], ledger, attempt["node_id"],
+                int(attempt["attempt_number"]), orca_cli,
+            )
             base_branch = str(pr.get("baseRefName") or "").strip() or None
             if sync_local_branch:
-                local_sync = sync_local_base_branch(
-                    repository["repo_path"], base_branch, fetch=True, auto_push=auto_push_local_branch
+                dirty_action = auto_reconcile_dirty_local_worktree(
+                    config, ledger, repository, base_branch, at=current,
                 )
-                local_sync = _handle_repo_branch_sync_result(
-                    config, ledger, run_id, repository, local_sync, at=current,
-                )
+                if dirty_action and dirty_action.get("action") == "auto-committed":
+                    local_sync = _handle_repo_branch_sync_result(
+                        config, ledger, run_id, repository, dirty_action["sync"], at=current,
+                    )
+                else:
+                    local_sync = sync_local_base_branch(
+                        repository["repo_path"], base_branch, fetch=True, auto_push=auto_push_local_branch
+                    )
+                    local_sync = _handle_repo_branch_sync_result(
+                        config, ledger, run_id, repository, local_sync, at=current,
+                    )
                 synced_repos.add(Path(repository["repo_path"]))
             else:
                 command(["git", "-C", str(repository["repo_path"]), "fetch", "origin"])
@@ -3574,6 +4886,14 @@ def reconcile_pull_requests(
             base_branch = str(pr.get("baseRefName") or "main")
             head_branch = str(pr.get("headRefName") or attempt.get("branch") or "")
             if max_conflicts > 0 and conflict_count < max_conflicts and head_branch:
+                # Single-flight conflict resolution: wait if another PR just merged this tick
+                # or another conflict resolver is already active/queued for this repository.
+                if (
+                    repo_slug in merged_repos_this_tick
+                    or repo_slug in conflict_queued_repos_this_tick
+                    or ledger.has_active_conflict_resolution(repo_slug, exclude_node_id=attempt["node_id"])
+                ):
+                    continue
                 command(["git", "-C", str(repository["repo_path"]), "fetch", "origin"])
                 worktree_value = attempt.get("worktree_path")
                 clean_head = (
@@ -3608,6 +4928,7 @@ def reconcile_pull_requests(
                     summary,
                     round_number,
                 )
+                conflict_queued_repos_this_tick.add(repo_slug)
                 if attempt.get("orca_worktree_id"):
                     try:
                         orca_call(config, "worktree", "set", "--worktree", f"id:{attempt['orca_worktree_id']}",
@@ -3629,6 +4950,10 @@ def reconcile_pull_requests(
             extra = {"failure_patch_path": patch_path} if patch_path else {}
             ledger.finish(attempt["node_id"], attempt["attempt_number"], "needs-human",
                           summary=summary, **extra)
+            ledger.record_batch_outcome(
+                attempt["node_id"], succeeded=False,
+                max_consecutive_failures=max_batch_failures, reason=summary, at=current,
+            )
             if attempt.get("orca_worktree_id"):
                 try:
                     orca_call(config, "worktree", "set", "--worktree", f"id:{attempt['orca_worktree_id']}",
@@ -3639,16 +4964,139 @@ def reconcile_pull_requests(
             continue
         if mergeable == "UNKNOWN":
             continue
+        # Single-Flight Merge Train: merge at most 1 PR per repository per tick so subsequent PRs
+        # re-evaluate mergeability and status checks against the newly advanced base branch HEAD.
+        if repo_slug in merged_repos_this_tick:
+            updated.append({
+                "url": attempt["url"],
+                "status": "pr-open",
+                "pr_url": pr_url,
+                "deferred_merge": True,
+                "reason": "auto-merge deferred: waiting for previous PR merge in same cycle to settle",
+            })
+            continue
+        # Bring behind PR branches up to date with latest origin/<base> before merging so combined
+        # changes pass pre_merge_commands and CI together.
+        if merge_status == "BEHIND" and attempt.get("worktree_path") and Path(str(attempt["worktree_path"])).is_dir():
+            base_branch = str(pr.get("baseRefName") or "main")
+            head_branch = str(pr.get("headRefName") or attempt.get("branch") or "")
+            if head_branch:
+                command(["git", "-C", str(repository["repo_path"]), "fetch", "origin"])
+                clean_head = try_clean_merge_pr_conflict(
+                    Path(str(attempt["worktree_path"])), head_branch, base_branch, pre_merge_commands,
+                )
+                if clean_head:
+                    summary = f"PR updated with latest origin/{base_branch} before merge ({pr_url})"
+                    ledger._update(
+                        attempt["node_id"], attempt["attempt_number"], "pr-open",
+                        {"head_sha": clean_head, "summary": summary}, "pr_behind_auto_updated",
+                    )
+                    updated.append({
+                        "url": attempt["url"], "status": "pr-open", "pr_url": pr_url, "summary": summary,
+                    })
+                    continue
+                max_conflicts = int(policy.get("max_conflict_resolutions", 2))
+                conflict_count = ledger.conflict_resolution_count(attempt["node_id"])
+                if (
+                    max_conflicts > 0
+                    and conflict_count < max_conflicts
+                    and repo_slug not in conflict_queued_repos_this_tick
+                    and not ledger.has_active_conflict_resolution(repo_slug, exclude_node_id=attempt["node_id"])
+                ):
+                    round_number = conflict_count + 1
+                    summary = (
+                        f"PR behind {base_branch} failed clean integration verification ({pr_url}); "
+                        f"queued automatic resolution ({round_number}/{max_conflicts})"
+                    )
+                    ledger.requeue_pr_conflict(
+                        attempt["node_id"],
+                        int(attempt["attempt_number"]),
+                        attempt.get("pr_number") or pr.get("number"),
+                        pr_url,
+                        head_branch,
+                        base_branch,
+                        str(pr.get("headRefOid") or attempt.get("head_sha") or ""),
+                        summary,
+                        round_number,
+                    )
+                    conflict_queued_repos_this_tick.add(repo_slug)
+                    updated.append({
+                        "url": attempt["url"], "status": "retry-pending", "pr_url": pr_url, "summary": summary,
+                    })
+                    continue
+                summary = f"PR integration with latest {base_branch} failed verification ({pr_url}); manual review required"
+                patch_path = export_failure_patch(repository["repo_path"], ledger.path, attempt)
+                extra = {"failure_patch_path": patch_path} if patch_path else {}
+                ledger.finish(attempt["node_id"], attempt["attempt_number"], "needs-human",
+                              summary=summary, **extra)
+                updated.append({"url": attempt["url"], "status": "needs-human", "pr_url": pr_url, "summary": summary})
+                continue
         if require_ci:
-            ci_state, ci_detail = evaluate_pr_checks(pr.get("statusCheckRollup"))
+            rollup = pr.get("statusCheckRollup")
+            ci_state, ci_detail = evaluate_pr_checks(rollup)
+            pr_updated_dt = ledger.pr_last_updated_at(attempt["node_id"], int(attempt["attempt_number"]))
+            if pr_updated_dt is None and isinstance(pr.get("updatedAt"), str):
+                try:
+                    pr_updated_dt = parse_time(str(pr["updatedAt"]))
+                except WatcherError:
+                    pr_updated_dt = None
+            if (
+                ci_state == "passed"
+                and (not isinstance(rollup, list) or len(rollup) == 0)
+                and ci_grace_seconds > 0
+                and repo_has_github_workflows(Path(repository["repo_path"]))
+                and pr_updated_dt is not None
+            ):
+                age_sec = (current - pr_updated_dt).total_seconds()
+                if age_sec < ci_grace_seconds:
+                    ci_state = "pending"
+                    ci_detail = f"waiting for GitHub Actions check registration ({int(age_sec)}s/{ci_grace_seconds}s)"
             if ci_state == "pending":
+                if ci_pending_timeout > 0 and pr_updated_dt is not None:
+                    if (current - pr_updated_dt).total_seconds() > ci_pending_timeout:
+                        summary = f"PR checks still pending after {ci_pending_timeout}s ({pr_url})"
+                        ledger.finish(attempt["node_id"], attempt["attempt_number"], "needs-human", summary=summary)
+                        updated.append({
+                            "url": attempt["url"], "status": "needs-human", "pr_url": pr_url, "summary": summary,
+                        })
                 continue
             if ci_state == "failed":
+                head_oid = str(pr.get("headRefOid") or attempt.get("head_sha") or "unknown")
+                if max_ci_reruns > 0 and ledger.ci_rerun_count(attempt["node_id"], head_oid) < max_ci_reruns:
+                    failed_run_ids = extract_failed_workflow_run_ids(rollup)
+                    if failed_run_ids:
+                        rerun_ok = all(
+                            command([
+                                "gh", "run", "rerun", rid, "--repo", repo_slug, "--failed",
+                            ]).returncode == 0
+                            for rid in failed_run_ids
+                        )
+                        if rerun_ok:
+                            rerun_num = ledger.record_ci_rerun(
+                                attempt["node_id"], head_oid, failed_run_ids, at=current,
+                            )
+                            rerun_summary = (
+                                f"CI failed ({ci_detail}); triggered automatic failed-job rerun "
+                                f"({rerun_num}/{max_ci_reruns}) for {pr_url}"
+                            )
+                            ledger._update(
+                                attempt["node_id"], attempt["attempt_number"], "pr-open",
+                                {"summary": rerun_summary}, "pr_ci_auto_rerun",
+                            )
+                            updated.append({
+                                "url": attempt["url"], "status": "pr-open",
+                                "pr_url": pr_url, "summary": rerun_summary,
+                            })
+                            continue
                 summary = f"PR blocked by {ci_detail} ({pr_url})"
                 patch_path = export_failure_patch(repository["repo_path"], ledger.path, attempt)
                 extra = {"failure_patch_path": patch_path} if patch_path else {}
                 ledger.finish(attempt["node_id"], attempt["attempt_number"], "needs-human",
                               summary=summary, **extra)
+                ledger.record_batch_outcome(
+                    attempt["node_id"], succeeded=False,
+                    max_consecutive_failures=max_batch_failures, reason=summary, at=current,
+                )
                 if attempt.get("orca_worktree_id"):
                     try:
                         orca_call(config, "worktree", "set", "--worktree", f"id:{attempt['orca_worktree_id']}",
@@ -3667,6 +5115,13 @@ def reconcile_pull_requests(
                 updated.append({"url": attempt["url"], "status": "needs-human", "pr_url": pr_url, "summary": failure})
                 continue
         base_branch_for_guard = str(pr.get("baseRefName") or "").strip() or None
+        dirty_reconciled = auto_reconcile_dirty_local_worktree(
+            config, ledger, repository, base_branch_for_guard, at=current,
+        )
+        if dirty_reconciled and dirty_reconciled.get("action") == "auto-committed":
+            _handle_repo_branch_sync_result(
+                config, ledger, run_id, repository, dirty_reconciled["sync"], at=current,
+            )
         busy_reason = local_main_busy_reason(Path(repository["repo_path"]), base_branch_for_guard, at=current)
         if not busy_reason:
             bs_state = ledger.branch_sync_state(repository["repository"])
@@ -3705,10 +5160,26 @@ def reconcile_pull_requests(
         try:
             merge_github_pr(pr_url, merge_method)
         except WatcherError as exc:
+            err_msg = str(exc)
+            if transient_retry and (is_transient_network_error(err_msg) or is_transient_merge_error(err_msg)):
+                deferred_summary = f"auto-merge deferred due to transient GitHub/merge state ({err_msg})"
+                ledger._update(
+                    attempt["node_id"], attempt["attempt_number"], "pr-open",
+                    {"summary": deferred_summary}, "pr_merge_transient_retry",
+                )
+                updated.append({
+                    "url": attempt["url"],
+                    "status": "pr-open",
+                    "pr_url": pr_url,
+                    "deferred_merge": True,
+                    "reason": deferred_summary,
+                })
+                continue
             summary = f"automatic PR merge failed ({pr_url}): {exc}"
             ledger.finish(attempt["node_id"], attempt["attempt_number"], "needs-human", summary=summary)
             updated.append({"url": attempt["url"], "status": "needs-human", "pr_url": pr_url, "summary": summary})
             continue
+        merged_repos_this_tick.add(repo_slug)
         try:
             close_github_issue(attempt["url"])
         except WatcherError:
@@ -3717,10 +5188,18 @@ def reconcile_pull_requests(
             attempt["node_id"], attempt["attempt_number"], "merged",
             summary=f"PR automatically verified and merged: {pr_url}", merged_at=iso(current),
         )
+        ledger.record_batch_outcome(
+            attempt["node_id"], succeeded=True,
+            max_consecutive_failures=max_batch_failures, at=current,
+        )
         try:
             cleanup_attempt(repository["repo_path"], attempt, force=True, orca_cli=orca_cli)
         except WatcherError:
             pass
+        _cleanup_historical_attempt_worktrees(
+            repository["repo_path"], ledger, attempt["node_id"],
+            int(attempt["attempt_number"]), orca_cli,
+        )
         base_branch = str(pr.get("baseRefName") or "").strip() or None
         if sync_local_branch:
             local_sync = sync_local_base_branch(
@@ -3743,7 +5222,16 @@ def reconcile_pull_requests(
                 continue
             repo_name = str(repository["repository"])
             existing = ledger.branch_sync_state(repo_name)
-            if existing and existing.get("status") == "resolving":
+            if existing and existing.get("status") in {"resolving", "sync-pr-open"}:
+                synced_repos.add(repo_path)
+                continue
+            dirty_reconciled = auto_reconcile_dirty_local_worktree(
+                config, ledger, repository, None, at=current,
+            )
+            if dirty_reconciled and dirty_reconciled.get("action") == "auto-committed":
+                _handle_repo_branch_sync_result(
+                    config, ledger, run_id, repository, dirty_reconciled["sync"], at=current,
+                )
                 synced_repos.add(repo_path)
                 continue
             effective_auto_push = auto_push_local_branch
@@ -3769,6 +5257,141 @@ def reconcile_pull_requests(
     return updated
 
 
+def _attempt_budget_exhausted(
+    config: dict[str, Any],
+    ledger: Ledger,
+    attempt: dict[str, Any],
+    max_attempts: int,
+) -> bool:
+    conflict_ctx = ledger.conflict_context_for_attempt(
+        attempt["node_id"], int(attempt["attempt_number"])
+    )
+    if conflict_ctx is not None:
+        max_conflicts = int(config.get("policy", {}).get("max_conflict_resolutions", 2))
+        return int(conflict_ctx.get("round") or 1) >= max_conflicts
+    return ledger.implementation_attempt_count(attempt["node_id"]) >= max_attempts
+
+
+def _check_worker_interactive_wait(
+    config: dict[str, Any],
+    ledger: Ledger,
+    dispatch_id: str,
+    show: dict[str, Any],
+    current: dt.datetime,
+) -> str | None:
+    if not bool(config.get("policy", {}).get("unattended_decisions", False)):
+        return None
+    indicator = find_named_string(
+        show,
+        {
+            "agentState", "agent_state", "activityState", "activity_state",
+            "turnState", "turn_state", "waitReason", "wait_reason",
+        },
+    )
+    normalized = (indicator or "").strip().lower()
+    waiting_states = {
+        "waiting_for_input", "waiting-for-input", "awaiting_input", "awaiting-input",
+        "permission", "waiting_permission", "approval_required", "input_required", "ask_user",
+    }
+    meta_key = f"{WAIT_NUDGE_META_PREFIX}{dispatch_id}"
+    if normalized not in waiting_states:
+        if ledger.metadata(meta_key) is not None:
+            ledger.delete_metadata(meta_key)
+        return None
+    raw = ledger.metadata(meta_key)
+    wait_since: dt.datetime | None = None
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("since"), str):
+                wait_since = parse_time(parsed["since"])
+        except (ValueError, json.JSONDecodeError):
+            wait_since = None
+    if wait_since is None:
+        ledger.set_metadata(meta_key, json.dumps({"since": iso(current), "indicator": normalized}))
+        return None
+    wait_limit = int(config.get("interactive_wait_timeout_seconds", 180))
+    waited = (current - wait_since).total_seconds()
+    if waited >= wait_limit:
+        return (
+            f"worker stalled waiting for interactive input ({normalized}) for {int(waited)}s "
+            "in unattended mode"
+        )
+    return None
+
+
+def _check_worker_thrash_loop(
+    ledger: Ledger,
+    attempt: dict[str, Any],
+    elapsed: float,
+) -> tuple[str | None, bool]:
+    """Detect edit-revert Git-tree oscillation or output-spinning without worktree edits.
+    Returns (reason, force_needs_human).
+    """
+    wt_raw = attempt.get("worktree_path")
+    if not isinstance(wt_raw, str) or not wt_raw:
+        return None, False
+    wt_path = Path(wt_raw)
+    if not wt_path.is_dir() or not (wt_path / ".git").exists():
+        return None, False
+    head = _rev_sha(wt_path, "HEAD") or ""
+    st = command(["git", "-C", str(wt_path), "status", "--porcelain"])
+    df = command(["git", "-C", str(wt_path), "diff", "--binary"], timeout=15.0)
+    if st.returncode != 0 or df.returncode != 0:
+        return None, False
+    tree_hash = hashlib.sha256(
+        f"{head}\n{st.stdout}\n{df.stdout}".encode("utf-8", errors="replace")
+    ).hexdigest()[:16]
+    meta_key = f"{THRASH_META_PREFIX}{attempt['node_id']}:{attempt['attempt_number']}"
+    state: dict[str, Any] = {
+        "last_hash": None,
+        "history": [],
+        "unchanged_heartbeats": 0,
+        "oscillations": 0,
+    }
+    raw = ledger.metadata(meta_key)
+    if raw:
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                state.update(loaded)
+        except json.JSONDecodeError:
+            pass
+    last_hash = state.get("last_hash")
+    history = list(state.get("history") or [])
+    unchanged = int(state.get("unchanged_heartbeats") or 0)
+    oscillations = int(state.get("oscillations") or 0)
+    if last_hash is None:
+        history = [tree_hash]
+    elif tree_hash != last_hash:
+        if tree_hash in history:
+            oscillations += 1
+        history = (history + [tree_hash])[-12:]
+        unchanged = 0
+    else:
+        unchanged += 1
+    new_state = {
+        "last_hash": tree_hash,
+        "history": history,
+        "unchanged_heartbeats": unchanged,
+        "oscillations": oscillations,
+    }
+    ledger.set_metadata(meta_key, json.dumps(new_state))
+    if oscillations >= 3 and elapsed >= 300:
+        return (
+            "worker entered an edit-revert oscillation loop "
+            f"(cycled across identical Git tree states {oscillations} times)",
+            True,
+        )
+    if unchanged >= 8 and elapsed >= 900:
+        return (
+            f"worker emitted {unchanged} output heartbeats over {int(elapsed)}s "
+            "without any Git worktree file changes",
+            False,
+        )
+    return None, False
+
+
 def reconcile_workers(
     config: dict[str, Any],
     ledger: Ledger,
@@ -3778,6 +5401,9 @@ def reconcile_workers(
     worker_timeout = int(config.get("worker_timeout_seconds", 2700))
     heartbeat_timeout = int(config.get("heartbeat_timeout_seconds", 900))
     max_attempts = int(config.get("max_attempts", ledger.max_attempts))
+    policy = config.get("policy", {})
+    transient_retry = bool(policy.get("transient_network_retry", False))
+    max_batch_failures = int(policy.get("max_consecutive_batch_failures", 0))
     completed: list[dict[str, Any]] = []
     for attempt in ledger.active_attempts():
         dispatch_id = attempt.get("orca_dispatch_id")
@@ -3790,8 +5416,14 @@ def reconcile_workers(
         state = worker_state(show)
         repository = next((item for item in config["repositories"]
                            if item["repository"] == attempt["repository"]), None)
+        loop_meta_key = f"{THRASH_META_PREFIX}{attempt['node_id']}:{attempt['attempt_number']}"
+        wait_meta_key = f"{WAIT_NUDGE_META_PREFIX}{dispatch_id}"
         if state == "running":
             last_hb_str = attempt.get("last_heartbeat") or attempt.get("lease_started_at")
+            started_str = attempt.get("lease_started_at")
+            elapsed = (current - parse_time(started_str)).total_seconds() if started_str else 0.0
+            thrash_reason: str | None = None
+            force_needs_human = False
             try:
                 probe = orca_call(config, "orchestration", "worker-read", "--dispatch", dispatch_id,
                                   "--source", "auto", "--limit", "50")
@@ -3802,13 +5434,21 @@ def reconcile_workers(
                         ledger.heartbeat(attempt["node_id"], attempt["attempt_number"],
                                          at=current, output_digest=digest)
                         last_hb_str = iso(current)
+                        thrash_reason, force_needs_human = _check_worker_thrash_loop(
+                            ledger, attempt, elapsed,
+                        )
             except WatcherError:
                 pass
-            started_str = attempt.get("lease_started_at")
-            elapsed = (current - parse_time(started_str)).total_seconds() if started_str else 0.0
             silent = (current - parse_time(last_hb_str)).total_seconds() if last_hb_str else elapsed
+            interactive_wait_reason = _check_worker_interactive_wait(
+                config, ledger, dispatch_id, show, current,
+            )
             timeout_reason: str | None = None
-            if worker_timeout > 0 and elapsed > worker_timeout:
+            if thrash_reason is not None:
+                timeout_reason = thrash_reason
+            elif interactive_wait_reason is not None:
+                timeout_reason = interactive_wait_reason
+            elif worker_timeout > 0 and elapsed > worker_timeout:
                 timeout_reason = f"worker exceeded hard timeout of {worker_timeout}s ({int(elapsed)}s elapsed)"
             elif heartbeat_timeout > 0 and silent > heartbeat_timeout:
                 timeout_reason = (
@@ -3832,14 +5472,24 @@ def reconcile_workers(
             if stop_failed:
                 status = "needs-human"
                 summary = f"{timeout_reason}; failed to stop Orca worker: {stop_failed}"
-            elif int(attempt["attempt_number"]) >= max_attempts:
+            elif force_needs_human:
+                status = "needs-human"
+                summary = f"{timeout_reason}; worker stopped for human review"
+            elif _attempt_budget_exhausted(config, ledger, attempt, max_attempts):
                 status = "needs-human"
                 summary = f"{timeout_reason}; worker stopped after reaching max attempts ({max_attempts})"
             else:
                 status = "failed"
                 summary = f"{timeout_reason}; worker stopped"
+            ledger.delete_metadata(loop_meta_key)
+            ledger.delete_metadata(wait_meta_key)
             ledger.finish(attempt["node_id"], attempt["attempt_number"], status,
                           summary=summary, **extra)
+            if status == "needs-human":
+                ledger.record_batch_outcome(
+                    attempt["node_id"], succeeded=False,
+                    max_consecutive_failures=max_batch_failures, reason=summary, at=current,
+                )
             if attempt.get("orca_worktree_id"):
                 try:
                     orca_call(config, "worktree", "set", "--worktree", f"id:{attempt['orca_worktree_id']}",
@@ -3860,13 +5510,17 @@ def reconcile_workers(
         if state == "failed" and last_error == "agent_prompt_stalled":
             try:
                 output = orca_call(config, "orchestration", "worker-read", "--dispatch", dispatch_id,
-                                   "--source", "auto", "--limit", "200")
+                                   "--source", "auto", "--limit", "600")
                 receipt_output = string_content(output)
                 receipt = parse_receipt(receipt_output)
                 if receipt is not None and is_placeholder_receipt(receipt):
                     receipt = None
             except WatcherError:
-                continue
+                receipt = load_file_receipt(ledger.path, attempt.get("run_id"))
+                if receipt is None:
+                    continue
+            if receipt is None:
+                receipt = load_file_receipt(ledger.path, attempt.get("run_id"))
             if receipt is None:
                 non_placeholder_lines = [
                     line.strip() for line in strip_ansi(receipt_output).splitlines()
@@ -3879,24 +5533,29 @@ def reconcile_workers(
         elif state == "failed":
             try:
                 output = orca_call(config, "orchestration", "worker-read", "--dispatch", dispatch_id,
-                                   "--source", "auto", "--limit", "200")
+                                   "--source", "auto", "--limit", "600")
                 receipt_output = string_content(output)
                 receipt = parse_receipt(receipt_output)
                 if receipt is not None and is_placeholder_receipt(receipt):
                     receipt = None
             except WatcherError:
                 receipt = None
+            if receipt is None:
+                receipt = load_file_receipt(ledger.path, attempt.get("run_id"))
             if receipt is not None:
                 state = "completed"
         default_fail_summary = (
             f"Orca worker failed ({last_error})" if last_error else "Orca worker failed or stopped"
         )
         status, summary, evidence = "failed", default_fail_summary, {}
+        conflict_ctx = ledger.conflict_context_for_attempt(
+            attempt["node_id"], int(attempt["attempt_number"])
+        )
         if state == "completed":
             if receipt is None and not receipt_output:
                 try:
                     output = orca_call(config, "orchestration", "worker-read", "--dispatch", dispatch_id,
-                                       "--source", "auto", "--limit", "200")
+                                       "--source", "auto", "--limit", "600")
                     receipt_output = string_content(output)
                     receipt = parse_receipt(receipt_output)
                     if receipt is not None and is_placeholder_receipt(receipt):
@@ -3907,28 +5566,36 @@ def reconcile_workers(
                 repository = next(item for item in config["repositories"]
                                   if item["repository"] == attempt["repository"])
             if receipt is None:
+                receipt = load_file_receipt(ledger.path, attempt.get("run_id"))
+            if receipt is None:
                 receipt = recover_receipt_from_repair_ledger(repository, attempt)
-            worker_mode = config.get("policy", {}).get("worker_mode", "standard")
+            worker_mode = policy.get("worker_mode", "standard")
             status, summary, evidence = verified_receipt(
-                receipt, repository, attempt, output=receipt_output, worker_mode=worker_mode
+                receipt,
+                repository,
+                attempt,
+                output=receipt_output,
+                worker_mode=worker_mode,
+                require_repair_ledger=(conflict_ctx is None),
             )
         if status == "ready-for-review" and repository is not None:
-            publication = config.get("policy", {}).get("publication", "auto-merge")
+            publication = policy.get("publication", "auto-merge")
             if publication in {"pr-only", "auto-merge"}:
-                pre_merge_commands = list(config.get("policy", {}).get("pre_merge_commands", []))
+                pre_merge_commands = list(policy.get("pre_merge_commands", []))
                 worktree_path = Path(str(attempt["worktree_path"]))
                 failure = (
                     run_pre_merge_commands(worktree_path, pre_merge_commands)
                     if pre_merge_commands and worktree_path.is_dir() else None
                 )
                 if failure is not None:
-                    status = "needs-human" if int(attempt["attempt_number"]) >= max_attempts else "failed"
+                    status = (
+                        "needs-human"
+                        if _attempt_budget_exhausted(config, ledger, attempt, max_attempts)
+                        else "failed"
+                    )
                     summary = failure
                 else:
                     merged_attempt = {**attempt, **evidence}
-                    conflict_ctx = ledger.conflict_context_for_attempt(
-                        attempt["node_id"], int(attempt["attempt_number"])
-                    )
                     try:
                         if conflict_ctx is not None:
                             pr_info = publish_conflict_resolution_pr(
@@ -3937,8 +5604,15 @@ def reconcile_workers(
                         else:
                             pr_info = publish_attempt_pr(config, repository, merged_attempt, summary)
                     except WatcherError as exc:
-                        status = "needs-human"
-                        summary = f"automatic PR publication failed: {exc}"
+                        if transient_retry and is_transient_network_error(str(exc)):
+                            status = "publish-pending"
+                            summary = (
+                                f"verified locally; PR publication deferred due to transient network "
+                                f"error ({exc}): {summary}"
+                            )
+                        else:
+                            status = "needs-human"
+                            summary = f"automatic PR publication failed: {exc}"
                     else:
                         status = "pr-open"
                         evidence = {**evidence, **pr_info}
@@ -3946,11 +5620,25 @@ def reconcile_workers(
                             summary = f"PR conflict resolved and updated ({pr_info['pr_url']}): {summary}"
                         else:
                             summary = f"PR opened ({pr_info['pr_url']}): {summary}"
+        if status == "failed" and _attempt_budget_exhausted(config, ledger, attempt, max_attempts):
+            status = "needs-human"
         if status in {"failed", "needs-human", "blocked"} and repository is not None:
             patch_path = export_failure_patch(repository["repo_path"], ledger.path, attempt)
             if patch_path:
                 evidence = {**evidence, "failure_patch_path": patch_path}
+        ledger.delete_metadata(loop_meta_key)
+        ledger.delete_metadata(wait_meta_key)
         ledger.finish(attempt["node_id"], attempt["attempt_number"], status, summary=summary, **evidence)
+        if status in {"ready-for-review", "pr-open", "publish-pending"}:
+            ledger.record_batch_outcome(
+                attempt["node_id"], succeeded=True,
+                max_consecutive_failures=max_batch_failures, at=current,
+            )
+        elif status in {"needs-human", "blocked"}:
+            ledger.record_batch_outcome(
+                attempt["node_id"], succeeded=False,
+                max_consecutive_failures=max_batch_failures, reason=summary, at=current,
+            )
         if attempt.get("orca_worktree_id"):
             orca_call(config, "worktree", "set", "--worktree", f"id:{attempt['orca_worktree_id']}",
                       "--workspace-status", "in-review", "--comment", f"{status}: {summary[:180]}")
@@ -4130,49 +5818,79 @@ def main() -> int:
                     result, code = {
                         "completed": reconcile_workers(config, ledger),
                         "branch_sync_completed": reconcile_branch_sync_workers(config, ledger),
+                        "published_pending": reconcile_pending_publications(config, ledger),
                         "pull_requests": reconcile_pull_requests(config, ledger, run_id=run_id),
                         "started": work_available(config, ledger, run_id),
                     }, 0
+                    result["restored_stashes"] = restore_idle_auto_stashes(config, ledger)
                 elif args.command_name == "once":
                     run_id = ensure_orca_run(config, ledger)
                     result, code = {
                         "detection": poll(config, ledger),
                         "completed": reconcile_workers(config, ledger),
                         "branch_sync_completed": reconcile_branch_sync_workers(config, ledger),
+                        "published_pending": reconcile_pending_publications(config, ledger),
                         "pull_requests": reconcile_pull_requests(config, ledger, run_id=run_id),
                     }, 0
                     result["started"] = work_available(config, ledger, run_id)
+                    result["restored_stashes"] = restore_idle_auto_stashes(config, ledger)
                 else:
-                    run_id = None
-                    code = 0
-                    while True:
-                        missing = runtime_workspace_error(config)
-                        if missing:
-                            result = pause_for_missing_workspace(config, missing)
-                            break
-                        try:
-                            active_scheduler = scheduler_enabled(config)
-                        except WatcherError as exc:
-                            result = {"status": "scheduler-unavailable", "error": str(exc)}
-                            code = 2
-                            break
-                        if not active_scheduler:
-                            result = {"status": "scheduler-paused"}
-                            break
-                        try:
-                            run_id = run_id or ensure_orca_run(config, ledger)
-                            value = {
-                                "detection": poll(config, ledger),
-                                "completed": reconcile_workers(config, ledger),
-                                "branch_sync_completed": reconcile_branch_sync_workers(config, ledger),
-                                "pull_requests": reconcile_pull_requests(config, ledger, run_id=run_id),
-                            }
-                            value["started"] = work_available(config, ledger, run_id)
-                            print(json.dumps(value, ensure_ascii=False), flush=True)
-                        except (WatcherError, OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
-                            print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False),
-                                  file=sys.stderr, flush=True)
-                        time.sleep(config["poll_interval_seconds"])
+                    with coordinator_singleton_lock(config["state_db"]) as acquired:
+                        if not acquired:
+                            result, code = {"status": "already-running"}, 0
+                        else:
+                            run_id = None
+                            code = 0
+                            ticks_completed = 0
+                            scheduler_failures = 0
+                            inhibitor = SleepInhibitor()
+                            try:
+                                while True:
+                                    ledger.set_metadata(COORDINATOR_HEARTBEAT_KEY, iso(now()))
+                                    ledger.set_metadata(COORDINATOR_PID_KEY, str(os.getpid()))
+                                    missing = runtime_workspace_error(config)
+                                    if missing:
+                                        result = pause_for_missing_workspace(config, missing)
+                                        break
+                                    try:
+                                        active_scheduler = scheduler_enabled(config)
+                                        scheduler_failures = 0
+                                    except WatcherError as exc:
+                                        scheduler_failures += 1
+                                        if ticks_completed == 0 or scheduler_failures >= 3:
+                                            result = {"status": "scheduler-unavailable", "error": str(exc)}
+                                            code = 2
+                                            break
+                                        active_scheduler = True
+                                    if not active_scheduler:
+                                        result = {"status": "scheduler-paused"}
+                                        break
+                                    try:
+                                        run_id = run_id or ensure_orca_run(config, ledger)
+                                        value = {
+                                            "detection": poll(config, ledger),
+                                            "completed": reconcile_workers(config, ledger),
+                                            "branch_sync_completed": reconcile_branch_sync_workers(config, ledger),
+                                            "published_pending": reconcile_pending_publications(config, ledger),
+                                            "pull_requests": reconcile_pull_requests(config, ledger, run_id=run_id),
+                                        }
+                                        value["started"] = work_available(config, ledger, run_id)
+                                        value["restored_stashes"] = restore_idle_auto_stashes(config, ledger)
+                                        ticks_completed += 1
+                                        ledger.set_metadata(COORDINATOR_HEARTBEAT_KEY, iso(now()))
+                                        inhibitor.sync(active=ledger.has_pending_or_active_work())
+                                        print(json.dumps(value, ensure_ascii=False), flush=True)
+                                    except (WatcherError, OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
+                                        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False),
+                                              file=sys.stderr, flush=True)
+                                    poll_interval = float(config["poll_interval_seconds"])
+                                    sleep_started = now()
+                                    time.sleep(poll_interval)
+                                    actual_sleep = (now() - sleep_started).total_seconds()
+                                    if actual_sleep > poll_interval + 30.0:
+                                        ledger.extend_active_timers(actual_sleep - poll_interval)
+                            finally:
+                                inhibitor.stop()
             finally:
                 ledger.close()
     except (WatcherError, OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:

@@ -34,6 +34,14 @@ Version 3 has this shape:
     "require_ci": true,
     "sync_local_branch": true,
     "auto_push_local_branch": true,
+    "auto_clean_local_worktree": true,
+    "transient_network_retry": true,
+    "unattended_decisions": true,
+    "auto_sync_pr_on_protected_branch": true,
+    "ci_registration_grace_seconds": 90,
+    "ci_pending_timeout_seconds": 3600,
+    "max_ci_reruns": 1,
+    "max_consecutive_batch_failures": 3,
     "max_conflict_resolutions": 2,
     "max_branch_sync_resolutions": 2,
     "worker_mode": "standard",
@@ -119,4 +127,13 @@ python3 scripts/autopilot_admin.py discard \
 python3 scripts/autopilot_admin.py uninstall --repository-id R_kgDOExample
 ```
 
-`uninstall` pauses first and refuses queued, claimed, running, retry-pending, review-ready, or human-action attempts. A failed or blocked attempt also blocks while its recorded worktree still exists. After the gate passes, the command exports Orca Automation run history, removes the Automation and Git marker, and atomically moves configuration, SQLite, logs, and runtime copies to `~/.local/state/github-issue-autopilot/archives/`. It never deletes the local repository.
+`uninstall` pauses first and refuses queued, claimed, running, retry-pending, review-ready, publish-pending, or human-action attempts. A failed or blocked attempt also blocks while its recorded worktree still exists. After the gate passes, the command exports Orca Automation run history, removes the Automation and Git marker, and atomically moves configuration, SQLite, logs, and runtime copies to `~/.local/state/github-issue-autopilot/archives/`. It never deletes the local repository.
+
+## Unattended overnight safeguards
+
+When `publication` is `auto-merge` (the default installed by `autopilot_admin.py install`), additional unattended safeguards protect multi-Issue overnight runs:
+
+- **Zero-token coordinator recovery & sleep resilience**: `automation-precheck` verifies both the coordinator terminal connection and its `coordinator_heartbeat` freshness in SQLite; missing, duplicate, or stale-heartbeat zombie coordinators are restarted directly inside the Python precheck (`run_automation: false`, zero LLM tokens). An exclusive coordinator file lock prevents duplicate `issue_watcher.py run` loops, `caffeinate` keeps macOS awake only while work is queued/active/open-PR, and wall-clock sleep-jump detection shifts active lease/heartbeat deadlines forward on wake.
+- **Canonical mainline pinning & automatic local worktree reconciliation (`policy.auto_clean_local_worktree`)**: child worktrees always anchor to the canonical base branch (`main` / `origin/main`). When no `/local` direct-dev lock or mid-rebase/merge operation is active, valid uncommitted edits on the local base branch (passing `pre_merge_commands` and excluding sensitive filenames or conflict markers) are automatically committed and pushed to `main` (or pushed to `autopilot/sync-<base>-<sha>` with an automated Sync PR when `policy.auto_sync_pr_on_protected_branch` is enabled and branch protection blocks direct pushes). Failing or sensitive drafts are stashed under a tracked `autopilot-auto-stash:...` label and automatically restored once the queue drains.
+- **Network-outage tolerance (`policy.transient_network_retry`) & atomic file receipts**: transient preflight network failures roll claims back to `queued` without consuming `max_attempts`; locally verified workers hitting transient push/PR errors save state as `publish-pending` (releasing the worker with zero extra tokens, while holding conflict-group locks) and auto-publish once connectivity returns. Workers also write `<state_dir>/receipts/<run_id>.json` so truncated terminal logs cannot hide a completed run.
+- **Single-flight merge train, CI grace/rerun & anti-loop circuit breakers**: at most one PR merges per repository per tick, behind PR branches integrate `origin/<base>` before merging, conflict-resolution workers run one-at-a-time per repository without consuming implementation `max_attempts`, `ci_registration_grace_seconds` (default `90`) waits for GitHub Actions check registration, `max_ci_reruns` (default `1`) triggers `gh run rerun --failed` once on failed checks, Git-tree edit-revert oscillation stops looping workers early, identical consecutive failure patches circuit-break immediately, and `max_consecutive_batch_failures` (default `3`) pauses new Issue claims after consecutive distinct-Issue failures until a manual `retry` clears the breaker.
